@@ -1,0 +1,26 @@
+name: Prepare pinned Folo client
+description: Fetch only the public, locked client revision and install its test dependencies
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        client="$(cat deploy/client.lock)"
+        [[ "$client" =~ ^[0-9a-f]{40}$ ]]
+        git init "$RUNNER_TEMP/folo-client"
+        git -C "$RUNNER_TEMP/folo-client" fetch --depth=1 https://github.com/EiraWalker/folo-client.git "$client"
+        git -C "$RUNNER_TEMP/folo-client" checkout --detach FETCH_HEAD
+        test "$(git -C "$RUNNER_TEMP/folo-client" rev-parse HEAD)" = "$client"
+    - uses: pnpm/action-setup@v6
+      with:
+        version: 12.5.1
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+    - shell: bash
+      working-directory: ${{ runner.temp }}/folo-client
+      run: |
+        pnpm --filter @follow/web... --filter Folo --filter folocli... install --frozen-lockfile --ignore-scripts
+        pnpm --filter Folo exec playwright install --with-deps chromium
+        pnpm --filter folocli build

@@ -1,3 +1,5 @@
+> FoloScale is a Miniflux derivative with the Folo Web client and RSSHub support. [Deployment, upgrades, and backups](deploy/README.md).
+
 Miniflux 2
 ==========
 

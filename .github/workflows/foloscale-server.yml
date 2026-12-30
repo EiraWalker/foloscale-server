@@ -1,0 +1,162 @@
+name: FoloScale Server CI & Container Release
+on:
+  push:
+    branches: [main]
+    tags: ['foloscale-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/eirawalker/miniflux-folo
+
+jobs:
+  test:
+    if: github.repository == 'EiraWalker/miniflux-folo' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/foloscale-v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      FOLOSCALE_TEST_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/postgres?sslmode=disable
+      FOLOSCALE_TEST_SECOND_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/second?sslmode=disable
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: fixture-db-only
+        ports: ['55432:5432']
+        options: --health-cmd pg_isready --health-interval 3s --health-timeout 4s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805725da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the release ref
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^foloscale-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          fi
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+      - name: Run Go tests and vet
+        run: |
+          go test -timeout 120s ./...
+          go vet ./...
+      - uses: ./.github/actions/foloscale-client
+      - name: Build locked Folo Web
+        working-directory: ${{ runner.temp }}/folo-client
+        env:
+          VITE_API_URL: http://127.0.0.1:3210
+          VITE_WEB_URL: http://127.0.0.1:3210
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          pnpm --filter Folo build:web
+          node scripts/prepare-foloscale-web.mjs
+          test -s apps/desktop/out/web/index.html
+          cp LICENSE apps/desktop/out/web/LICENSE
+          printf 'FoloScale Web is based on Folo. Corresponding source: https://github.com/EiraWalker/folo-client/tree/%s\n' "$(git rev-parse HEAD)" > apps/desktop/out/web/SOURCE.txt
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Install OCI archive transport
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+      - name: Build both image platforms
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-context "folo-web=$RUNNER_TEMP/folo-client/apps/desktop/out/web" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "io.github.eirawalker.foloscale.client-revision=$(cat deploy/client.lock)" \
+            --provenance=false --sbom=false \
+            --output "type=oci,dest=$RUNNER_TEMP/foloscale.oci.tar" .
+          skopeo inspect --raw "oci-archive:$RUNNER_TEMP/foloscale.oci.tar" > "$RUNNER_TEMP/index.json"
+          jq -e '[.manifests[].platform | (.os + "/" + .architecture)] | sort == ["linux/amd64","linux/arm64"]' "$RUNNER_TEMP/index.json"
+      - name: Test both binaries and run the full browser acceptance with the amd64 image
+        run: |
+          skopeo copy --override-os linux --override-arch arm64 "oci-archive:$RUNNER_TEMP/foloscale.oci.tar" docker-daemon:foloscale-candidate:arm64
+          test "$(docker image inspect --format '{{.Architecture}}' foloscale-candidate:arm64)" = arm64
+          docker run --rm --platform linux/arm64 foloscale-candidate:arm64 -version
+          docker exec "${{ job.services.postgres.id }}" createdb -U postgres arm64
+          arm_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+          arm_origin="http://127.0.0.1:$arm_port"
+          arm_container=$(docker run --detach --rm --platform linux/arm64 --network host \
+            -e LISTEN_ADDR="127.0.0.1:$arm_port" -e BASE_URL="$arm_origin" \
+            -e DATABASE_URL="postgres://postgres:fixture-db-only@127.0.0.1:55432/arm64?sslmode=disable" \
+            -e RUN_MIGRATIONS=1 -e FOLO_ENABLED=1 -e FOLO_API_HOSTS="127.0.0.1:$arm_port" \
+            -e FOLO_WEB_HOSTS="127.0.0.1:$arm_port" foloscale-candidate:arm64)
+          trap 'docker stop "$arm_container" >/dev/null 2>&1 || true' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused --max-time 8 "$arm_origin/folo/healthz" >/dev/null
+          curl -fsS "$arm_origin/" | grep -F 'env_injection' >/dev/null
+          docker stop "$arm_container"
+          trap - EXIT
+          skopeo copy --override-os linux --override-arch amd64 "oci-archive:$RUNNER_TEMP/foloscale.oci.tar" docker-daemon:foloscale-candidate:amd64
+          test "$(docker image inspect --format '{{.Architecture}}' foloscale-candidate:amd64)" = amd64
+          docker run --rm foloscale-candidate:amd64 -version
+          docker exec "${{ job.services.postgres.id }}" createdb -U postgres second
+          deploy/test-container.sh foloscale-candidate:amd64 "$RUNNER_TEMP/folo-client"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tested-oci-image
+          path: ${{ runner.temp }}/foloscale.oci.tar
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805725da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-oci-image
+          path: ${{ runner.temp }}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+      - id: publish
+        name: Push the tested OCI image and tag it
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: deploy/publish-image.sh
+
+  public-deploy:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FOLOSCALE_TEST_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/postgres?sslmode=disable
+      FOLOSCALE_TEST_SECOND_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/second?sslmode=disable
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: fixture-db-only
+        ports: ['55432:5432']
+        options: --health-cmd pg_isready --health-interval 3s --health-timeout 4s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805725da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/foloscale-client
+      - name: Pull anonymously and deploy from the public Compose
+        env:
+          RELEASE_DIGEST: ${{ needs.release.outputs.digest }}
+        run: |
+          export DOCKER_CONFIG="$(mktemp -d)"
+          ref="$IMAGE@$RELEASE_DIGEST"
+          docker pull "$ref"
+          docker exec "${{ job.services.postgres.id }}" createdb -U postgres second
+          deploy/test-container.sh "$ref" "$RUNNER_TEMP/folo-client"
