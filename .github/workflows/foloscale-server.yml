@@ -90,7 +90,7 @@ jobs:
             -e FOLO_WEB_HOSTS="127.0.0.1:$arm_port" foloscale-candidate:arm64)
           trap 'docker stop "$arm_container" >/dev/null 2>&1 || true' EXIT
           curl -fsS --retry 30 --retry-delay 2 --retry-connrefused --max-time 8 "$arm_origin/folo/healthz" >/dev/null
-          curl -fsS "$arm_origin/" | grep -F 'env_injection' >/dev/null
+          curl -fsS -H "Accept: text/html" "$arm_origin/timeline/articles" | grep -F 'env_injection' >/dev/null
           docker stop "$arm_container"
           trap - EXIT
           skopeo copy --override-os linux --override-arch amd64 "oci-archive:$RUNNER_TEMP/foloscale.oci.tar" docker-daemon:foloscale-candidate:amd64

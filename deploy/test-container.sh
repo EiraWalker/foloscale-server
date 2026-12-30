@@ -24,10 +24,10 @@ export FOLOSCALE_DB_PASSWORD="$(openssl rand -hex 24)" MINIFLUX_ADMIN_PASSWORD="
 export MINIFLUX_ADMIN_USERNAME=compose-acceptance@example.test
 "${compose[@]}" up -d --wait --wait-timeout 90
 origin="http://localhost:$port"
-curl -fsS "$origin/healthcheck" >/dev/null
+curl -fsS "$origin/readyz" >/dev/null
 curl -fsS "$origin/folo/healthz" >/dev/null
 curl -fsS "$origin/folo/connect" >/dev/null
-curl -fsS "$origin/" | python3 -c 'import sys; assert "env_injection" in sys.stdin.read(), "Built-in Folo Web missing"'
+curl -fsS -H "Accept: text/html" "$origin/timeline/articles" | python3 -c 'import sys; assert "env_injection" in sys.stdin.read(), "Built-in Folo Web missing"'
 python3 - "$origin" <<'PY'
 import json
 import os
