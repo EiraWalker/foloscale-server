@@ -12,7 +12,7 @@ cleanup() {
   if ! "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1; then
     printf 'Could not remove Compose test project %s\n' "$project" >&2
   fi
-  rm -f "$test_dir/compose.yaml"
+  rm -f "$test_dir/compose.yaml" "$test_dir/run-fixture-container.sh" "$test_dir/fixture-image" "$test_dir/loopback.yaml"
   rmdir "$test_dir"
 }
 cp "$deploy_dir/compose.yaml" "$test_dir/compose.yaml"
@@ -47,7 +47,9 @@ curl -fsS "$origin/folo/healthz" >/dev/null
 printf 'Fresh public Compose started PostgreSQL and the image; health, embedded Web, sign-in and restart passed.\n'
 
 if [[ -n "$client" ]]; then
-  export FOLOSCALE_BIN="$deploy_dir/run-fixture-container.sh"
+  cp "$deploy_dir/run-fixture-container.sh" "$test_dir/run-fixture-container.sh"
+  printf '%s\n' "$image" > "$test_dir/fixture-image"
+  export FOLOSCALE_BIN="$test_dir/run-fixture-container.sh"
   export FOLO_WEB_ALL_UI=1 FOLOSCALE_WEB_CLI="$client/apps/cli/dist/index.js"
   node "$client/scripts/test-foloscale-web.mjs" /srv/folo-web
 fi
