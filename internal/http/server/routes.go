@@ -5,10 +5,12 @@ package server // import "miniflux.app/v2/internal/http/server"
 
 import (
 	"net/http"
+	"os"
 
 	"miniflux.app/v2/internal/api"
 	"miniflux.app/v2/internal/config"
 	"miniflux.app/v2/internal/fever"
+	"miniflux.app/v2/internal/folo"
 	"miniflux.app/v2/internal/googlereader"
 	"miniflux.app/v2/internal/storage"
 	"miniflux.app/v2/internal/ui"
@@ -23,6 +25,11 @@ func NewRouter(store *storage.Storage, pool *worker.Pool) http.Handler {
 	appMux := http.NewServeMux()
 
 	appMux.HandleFunc("GET /healthcheck", readinessProbe)
+	var foloHandler http.Handler
+	if os.Getenv("FOLO_ENABLED") == "1" {
+		foloHandler = folo.New(store)
+		appMux.Handle("/folo/", http.StripPrefix("/folo", foloHandler))
+	}
 
 	// Fever API routing.
 	feverHandler := fever.Middleware(store)(fever.NewHandler(store))
@@ -72,5 +79,8 @@ func NewRouter(store *storage.Storage, pool *worker.Pool) http.Handler {
 		rootMux.Handle("/", appHandler)
 	}
 
+	if foloHandler != nil && basePath == "" && !config.Opts.HasMaintenanceMode() {
+		return folo.WebHost(rootMux, foloHandler)
+	}
 	return rootMux
 }

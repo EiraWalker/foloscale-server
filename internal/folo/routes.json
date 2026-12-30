@@ -1,0 +1,39 @@
+{
+  "github": {
+    "name": "GitHub",
+    "url": "https://github.com",
+    "description": "Repositories and project activity",
+    "lang": "en",
+    "routes": {
+      "/issue/:user/:repo": {
+        "name": "Repository issues",
+        "path": "/issue/:user/:repo",
+        "example": "/github/issue/DIYgod/RSSHub",
+        "parameters": { "user": "Repository owner", "repo": "Repository name" },
+        "categories": ["programming"]
+      },
+      "/pulls/:user/:repo": {
+        "name": "Repository pull requests",
+        "path": "/pulls/:user/:repo",
+        "example": "/github/pulls/DIYgod/RSSHub",
+        "parameters": { "user": "Repository owner", "repo": "Repository name" },
+        "categories": ["programming"]
+      }
+    }
+  },
+  "rsshub": {
+    "name": "RSSHub",
+    "url": "https://docs.rsshub.app",
+    "description": "RSSHub route updates",
+    "lang": "en",
+    "routes": {
+      "/routes/:lang?": {
+        "name": "New routes",
+        "path": "/routes/:lang?",
+        "example": "/rsshub/routes/en",
+        "parameters": { "lang": "Documentation language" },
+        "categories": ["program-update"]
+      }
+    }
+  }
+}
