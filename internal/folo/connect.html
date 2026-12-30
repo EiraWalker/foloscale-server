@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choose a Folo server</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,sans-serif}body{margin:0;padding:clamp(1.2rem,8vw,6rem)}
+main{margin:auto;max-width:34rem}h1{margin-bottom:.5em}p{line-height:1.5}
+form{display:grid;gap:.8rem;margin:1.5rem 0}input,button{font:inherit;padding:.7rem .9rem;border-radius:.5rem;border:1px solid}
+button{cursor:pointer}a{color:inherit}#status{min-height:1.5em}#official{display:inline-block;margin-top:1em}
+</style></head>
+<body><main><h1>Choose a Folo server</h1>
+<p>Use the official server or enter the web address supplied by your self-hosted server administrator.</p>
+<form id="choose"><label for="server">Self-hosted server URL</label>
+<input id="server" name="server" type="url" autocomplete="off" placeholder="https://reader.example.net" required>
+<button type="submit">Check and save</button><output id="status" aria-live="polite"></output></form>
+<a href="https://app.folo.is" rel="noreferrer" id="official">Restore official server</a>
+</main><script>
+const server = document.querySelector('#server')
+const result = document.querySelector('#status')
+const button = document.querySelector('button')
+const profileKey = 'foloscale.server-origin'
+server.value = localStorage.getItem(profileKey) || location.origin
+const isLoopback = value => ['127.0.0.1', 'localhost', '[::1]'].includes(value)
+const siblingOfficial = value => /(^|\.)(folo\.is|follow\.is)$/.test(value)
+const leave = async (destination) => {
+  if (destination.origin !== location.origin) {
+    await fetch('/better-auth/sign-out', { method: 'POST', credentials: 'same-origin', signal: AbortSignal.timeout(2500) }).catch(() => {})
+  }
+  location.assign(destination.href)
+}
+document.querySelector('#choose').addEventListener('submit', async (event) => {
+  event.preventDefault()
+  button.disabled = true
+  result.textContent = 'Checking connection…'
+  try {
+    const target = new URL(server.value.trim())
+    if (target.username || target.password || target.pathname !== '/' || target.search || target.hash ||
+        siblingOfficial(target.hostname) || (target.protocol !== 'https:' && !(target.protocol === 'http:' && isLoopback(target.hostname)))) {
+      throw new Error('Enter a self-hosted HTTPS origin. HTTP is accepted only on loopback.')
+    }
+    if (target.origin !== location.origin && target.hostname === location.hostname) {
+      throw new Error('Use a separate hostname for each server so browser cookies cannot overlap.')
+    }
+    const health = await fetch(new URL('/folo/healthz', target), {
+      credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5000)
+    })
+    if (!health.ok || (await health.json()).service !== 'foloscale') {
+      throw new Error('The server did not identify itself as FoloScale.')
+    }
+    localStorage.setItem(profileKey, target.origin)
+    await leave(new URL('/timeline/articles/all/pending', target))
+  } catch (error) {
+    result.textContent = error instanceof TypeError || error.name === 'TimeoutError'
+      ? 'Could not reach that server. Check the address or ask your administrator.'
+      : error.message
+    button.disabled = false
+  }
+})
+document.querySelector('#official').addEventListener('click', event => {
+  event.preventDefault()
+  localStorage.removeItem(profileKey)
+  void leave(new URL(event.currentTarget.href))
+})
+</script></body></html>

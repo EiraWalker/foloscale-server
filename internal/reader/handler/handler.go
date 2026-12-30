@@ -5,8 +5,10 @@ package handler // import "miniflux.app/v2/internal/reader/handler"
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"time"
 
 	"miniflux.app/v2/internal/config"
@@ -18,6 +20,7 @@ import (
 	"miniflux.app/v2/internal/reader/icon"
 	"miniflux.app/v2/internal/reader/parser"
 	"miniflux.app/v2/internal/reader/processor"
+	"miniflux.app/v2/internal/rsshub"
 	"miniflux.app/v2/internal/storage"
 	"miniflux.app/v2/internal/urllib"
 )
@@ -107,6 +110,11 @@ func CreateFeedFromSubscriptionDiscovery(store *storage.Storage, userID int64, f
 
 // CreateFeed fetch, parse and store a new feed.
 func CreateFeed(store *storage.Storage, userID int64, feedCreationRequest *model.FeedCreationRequest) (*model.Feed, *locale.LocalizedErrorWrapper) {
+	return CreateFeedWithFoloScope(store, userID, feedCreationRequest, nil)
+}
+
+// CreateFeedWithFoloScope uses the native feed creation pipeline with a restricted RSSHub fetch policy.
+func CreateFeedWithFoloScope(store *storage.Storage, userID int64, feedCreationRequest *model.FeedCreationRequest, scope *rsshub.Scope) (*model.Feed, *locale.LocalizedErrorWrapper) {
 	slog.Debug("Begin feed creation process",
 		slog.Int64("user_id", userID),
 		slog.String("feed_url", urllib.RedactedURL(feedCreationRequest.FeedURL)),
@@ -122,6 +130,7 @@ func CreateFeed(store *storage.Storage, userID int64, feedCreationRequest *model
 	}
 
 	requestBuilder := fetcher.NewRequestBuilder().
+		WithFoloScope(scope).
 		WithUsernameAndPassword(feedCreationRequest.Username, feedCreationRequest.Password, feedCreationRequest.FeedURL).
 		WithUserAgent(feedCreationRequest.UserAgent, config.Opts.HTTPClientUserAgent()).
 		WithCookie(feedCreationRequest.Cookie, feedCreationRequest.FeedURL).
@@ -204,6 +213,7 @@ func CreateFeed(store *storage.Storage, userID int64, feedCreationRequest *model
 
 // RefreshFeed refreshes a feed.
 func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool) *locale.LocalizedErrorWrapper {
+	defer store.LockFoloRefresh()()
 	slog.Debug("Begin feed refresh process",
 		slog.Int64("user_id", userID),
 		slog.Int64("feed_id", feedID),
@@ -231,7 +241,12 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 	originalFeed.CheckedNow()
 	originalFeed.ScheduleNextCheck(weeklyEntryCount, time.Duration(0))
 
+	scope, scopeErr := resolveFoloRefreshScope(store, originalFeed)
+	if scopeErr != nil {
+		return locale.NewLocalizedErrorWrapper(scopeErr, "error.unable_to_fetch_feed", scopeErr)
+	}
 	requestBuilder := fetcher.NewRequestBuilder().
+		WithFoloScope(scope).
 		WithUsernameAndPassword(originalFeed.Username, originalFeed.Password, originalFeed.FeedURL).
 		WithUserAgent(originalFeed.UserAgent, config.Opts.HTTPClientUserAgent()).
 		WithCookie(originalFeed.Cookie, originalFeed.FeedURL).
@@ -380,4 +395,31 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 	}
 
 	return nil
+}
+
+// resolveFoloRefreshScope restores the binding for native scheduler jobs.
+func resolveFoloRefreshScope(store *storage.Storage, feed *model.Feed) (*rsshub.Scope, error) {
+	if os.Getenv("FOLO_ENABLED") != "1" {
+		return nil, nil
+	}
+	logical, hub, err := store.FoloRSSHubBinding(context.Background(), feed.UserID, feed.ID)
+	if err != nil {
+		return nil, err
+	}
+	if logical == "" {
+		u, err := rsshub.HTTPURL(feed.FeedURL)
+		if err != nil {
+			return nil, nil
+		}
+		return rsshub.OrdinaryScope(u), nil
+	}
+	base, key := os.Getenv("FOLO_RSSHUB_BASE_URL"), os.Getenv("FOLO_RSSHUB_ACCESS_KEY")
+	if hub != nil {
+		base, key = hub.Base, hub.Key
+	}
+	u, err := rsshub.Base(base)
+	if err != nil {
+		return nil, err
+	}
+	return rsshub.InstanceScope(u, key)
 }

@@ -219,17 +219,20 @@ func JoinBaseURLAndPath(baseURL, path string) (string, error) {
 // redactedPlaceholder replaces secrets in URLs, like url.URL.Redacted does for passwords.
 const redactedPlaceholder = "xxxxx"
 
-// RedactedURL returns rawURL with the userinfo password and the token query
-// parameter replaced by "xxxxx", for logs and errors. It returns "xxxxx" when
+// RedactedURL returns rawURL with the userinfo password and credential query
+// parameters replaced by "xxxxx", for logs and errors. It returns "xxxxx" when
 // rawURL cannot be parsed, since the raw string could hold a password.
 func RedactedURL(rawURL string) string {
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
 		return redactedPlaceholder
 	}
-	if values := parsedURL.Query(); values.Has("token") {
-		values.Set("token", redactedPlaceholder)
-		parsedURL.RawQuery = values.Encode()
+	values := parsedURL.Query()
+	for _, parameter := range []string{"token", "key"} {
+		if values.Has(parameter) {
+			values.Set(parameter, redactedPlaceholder)
+			parsedURL.RawQuery = values.Encode()
+		}
 	}
 	return parsedURL.Redacted()
 }

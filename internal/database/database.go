@@ -47,7 +47,7 @@ func Migrate(db *sql.DB) error {
 		}
 	}
 
-	return nil
+	return migrateFolo(db)
 }
 
 // IsSchemaUpToDate checks if the database schema is up to date.

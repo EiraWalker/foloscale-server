@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: Apache-2.0
+package folo
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+
+	"miniflux.app/v2/internal/config"
+	"miniflux.app/v2/internal/reader/fetcher"
+	"miniflux.app/v2/internal/rsshub"
+	"miniflux.app/v2/internal/storage"
+)
+
+//go:embed routes.json
+var starterCatalog []byte
+
+type route struct {
+	Path        string            `json:"path"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Location    string            `json:"location"`
+	Example     string            `json:"example"`
+	Categories  []string          `json:"categories"`
+	Maintainers []string          `json:"maintainers"`
+	Parameters  map[string]string `json:"parameters"`
+	View        *int              `json:"view,omitempty"`
+}
+type namespace struct {
+	Name        string           `json:"name"`
+	URL         string           `json:"url"`
+	Description string           `json:"description"`
+	Lang        string           `json:"lang"`
+	Routes      map[string]route `json:"routes"`
+}
+type catalog map[string]namespace
+type rawRoute struct {
+	Path                                 json.RawMessage
+	Parameters                           map[string]json.RawMessage
+	Name, Description, Location, Example string
+	Categories, Maintainers              []string
+	View                                 *int
+}
+
+func parseCatalog(bytes []byte) (catalog, error) {
+	raw := map[string]struct {
+		Name, URL, Description, Lang string
+		Routes                       map[string]rawRoute
+	}{}
+	if err := json.Unmarshal(bytes, &raw); err != nil {
+		return nil, err
+	}
+	out := catalog{}
+	for key, value := range raw {
+		n := namespace{Name: value.Name, URL: value.URL, Description: value.Description, Lang: value.Lang, Routes: map[string]route{}}
+		prefix := "/" + key
+		for name, item := range value.Routes {
+			paths := []string{name}
+			var pathsValue []string
+			var pathValue string
+			if json.Unmarshal(item.Path, &pathsValue) == nil && len(pathsValue) > 0 {
+				paths = pathsValue
+			} else if json.Unmarshal(item.Path, &pathValue) == nil && pathValue != "" {
+				paths = []string{pathValue}
+			}
+			args := map[string]string{}
+			for key, arg := range item.Parameters {
+				var desc string
+				if json.Unmarshal(arg, &desc) != nil {
+					var details struct{ Description string }
+					if json.Unmarshal(arg, &details) == nil {
+						desc = details.Description
+					}
+				}
+				args[key] = desc
+			}
+			for _, path := range paths {
+				local := "/" + strings.TrimLeft(path, "/")
+				if local == prefix || strings.HasPrefix(local, prefix+"/") {
+					local = strings.TrimPrefix(local, prefix)
+				}
+				if local == "" {
+					local = "/"
+				}
+				n.Routes[prefix+local] = route{Path: local, Name: item.Name, Description: item.Description, Location: item.Location, Example: item.Example,
+					Categories: append([]string{}, item.Categories...), Maintainers: append([]string{}, item.Maintainers...), Parameters: args, View: item.View}
+			}
+		}
+		out[key] = n
+	}
+	return out, nil
+}
+func loadCatalog(path string) catalog {
+	if path != "" {
+		bytes, err := os.ReadFile(path)
+		if err == nil {
+			if loaded, err := parseCatalog(bytes); err == nil {
+				return loaded
+			}
+		}
+		slog.Warn("Invalid Folo route catalog, using the bundled catalog")
+	}
+	loaded, _ := parseCatalog(starterCatalog)
+	return loaded
+}
+func wireHub(h storage.FoloHub) obj {
+	return obj{"id": idOf(hubKind, h.ID), "ownerUserId": idOf(userKind, h.UserID), "price": 0, "userLimit": nil, "description": nil,
+		"errorMessage": nil, "errorAt": nil, "userCount": 1, "owner": nil}
+}
+func (s *server) hub(ctx context.Context, user int64, wireID string) (*storage.FoloHub, error) {
+	id, err := readID(hubKind, wireID)
+	if err != nil {
+		return nil, err
+	}
+	hub, err := s.store.FoloHub(ctx, user, id)
+	if err != nil {
+		return nil, err
+	}
+	if hub == nil {
+		return nil, bad(404, "RSSHub instance not found")
+	}
+	return hub, nil
+}
+func (s *server) remap(ctx context.Context, user int64, selected *storage.FoloHub, only *int64, switchActive bool) error {
+	records, err := s.store.FoloSubscriptions(ctx, user)
+	if err != nil {
+		return err
+	}
+	var selectedID *int64
+	if selected != nil && selected.ID > 0 {
+		selectedID = &selected.ID
+	}
+	mappings := []storage.FoloRemap{}
+	for _, record := range records {
+		if record.Logical == nil || only != nil && (record.InstanceID == nil || *record.InstanceID != *only) {
+			continue
+		}
+		if selected == nil {
+			return bad(409, "Choose another RSSHub before clearing the selection")
+		}
+		target, err := resolveHub(*record.Logical, selected)
+		if err != nil {
+			return err
+		}
+		mappings = append(mappings, storage.FoloRemap{FeedID: record.FeedID, URL: target.u.String(), HubID: selectedID})
+	}
+	var changed *storage.FoloHub
+	if only != nil {
+		changed = selected
+	}
+	if err = s.store.RemapFoloFeeds(ctx, user, selectedID, switchActive, changed, mappings); err != nil {
+		if errorKind(err) == "23505" {
+			return bad(409, "Another subscription already uses this URL")
+		}
+		return err
+	}
+	return nil
+}
+func (s *server) registerRSSHub() {
+	s.add("POST /rsshub", true, func(w http.ResponseWriter, r *http.Request) error {
+		var req struct {
+			ID, BaseURL string
+			AccessKey   *string
+		}
+		if err := decode(w, r, &req); err != nil {
+			return err
+		}
+		if len(optional(req.AccessKey)) > 512 {
+			return bad(422, "RSSHub access key is too long")
+		}
+		base, err := rsshub.Base(req.BaseURL)
+		if err != nil {
+			return bad(422, err.Error())
+		}
+		user := uid(r)
+		s.lock.Lock()
+		defer s.lock.Unlock()
+		var hub *storage.FoloHub
+		if req.ID != "" {
+			hub, err = s.hub(r.Context(), user, req.ID)
+			if err != nil {
+				return err
+			}
+		}
+		key := optional(req.AccessKey)
+		if hub != nil && req.AccessKey == nil {
+			key = hub.Key
+		}
+		scope, err := rsshub.InstanceScope(base, key)
+		if err != nil {
+			return bad(422, err.Error())
+		}
+		response, err := fetcher.NewRequestBuilder().WithTimeout(config.Opts.HTTPClientTimeout()).WithFoloScope(scope).ExecuteRequest(base.String())
+		if err != nil {
+			return bad(502, "RSSHub connection failed")
+		}
+		response.Body.Close()
+		if response.StatusCode < 200 || response.StatusCode >= 400 {
+			return bad(502, "RSSHub connection failed")
+		}
+		if hub == nil {
+			err = s.store.CreateFoloHub(r.Context(), user, base.String(), key)
+			if errorKind(err) == "23505" {
+				return bad(409, "RSSHub instance already exists")
+			}
+		} else {
+			hub.Base, hub.Key = base.String(), key
+			err = s.remap(r.Context(), user, hub, &hub.ID, false)
+		}
+		if err != nil {
+			return err
+		}
+		return success(w)
+	})
+	s.add("GET /rsshub/list", true, func(w http.ResponseWriter, r *http.Request) error {
+		hubs, err := s.store.FoloHubs(r.Context(), uid(r))
+		if err != nil {
+			return err
+		}
+		out := []obj{}
+		for _, hub := range hubs {
+			out = append(out, wireHub(hub))
+		}
+		return data(w, out)
+	})
+	s.add("GET /rsshub", true, func(w http.ResponseWriter, r *http.Request) error {
+		hub, err := s.hub(r.Context(), uid(r), r.URL.Query().Get("id"))
+		if err != nil {
+			return err
+		}
+		instance := wireHub(*hub)
+		instance["baseUrl"], instance["accessKey"], instance["createdAt"] = hub.Base, nullString(hub.Key), iso(hub.Created)
+		return data(w, obj{"instance": instance, "purchase": nil})
+	})
+	s.add("POST /rsshub/use", true, func(w http.ResponseWriter, r *http.Request) error {
+		var req struct{ ID *string }
+		if err := decode(w, r, &req); err != nil {
+			return err
+		}
+		user := uid(r)
+		s.lock.Lock()
+		defer s.lock.Unlock()
+		var chosen *storage.FoloHub
+		var err error
+		if req.ID != nil {
+			chosen, err = s.hub(r.Context(), user, *req.ID)
+		} else if address := os.Getenv("FOLO_RSSHUB_BASE_URL"); address != "" {
+			chosen = &storage.FoloHub{Base: address, Key: os.Getenv("FOLO_RSSHUB_ACCESS_KEY")}
+		}
+		if err != nil {
+			return err
+		}
+		if err = s.remap(r.Context(), user, chosen, nil, true); err != nil {
+			return err
+		}
+		return success(w)
+	})
+	s.add("GET /rsshub/status", true, func(w http.ResponseWriter, r *http.Request) error {
+		hub, err := s.selected(r.Context(), uid(r))
+		if err != nil {
+			return err
+		}
+		out := obj{"purchase": nil, "configured": hub != nil}
+		if hub != nil && hub.ID > 0 {
+			out["usage"] = obj{"id": idOf(hubKind, hub.ID), "rsshubId": idOf(hubKind, hub.ID), "userId": idOf(userKind, hub.UserID)}
+		} else if hub != nil {
+			out["defaultBaseUrl"] = hub.Base
+		}
+		return data(w, out)
+	})
+	s.add("DELETE /rsshub", true, func(w http.ResponseWriter, r *http.Request) error {
+		var req struct{ ID string }
+		if err := decode(w, r, &req); err != nil {
+			return err
+		}
+		s.lock.Lock()
+		defer s.lock.Unlock()
+		hub, err := s.hub(r.Context(), uid(r), req.ID)
+		if err != nil {
+			return err
+		}
+		err = s.store.DeleteFoloHub(r.Context(), uid(r), hub.ID)
+		if errorKind(err) == "23503" {
+			return bad(409, "Switch RSSHub instances before deleting this one")
+		}
+		if err != nil {
+			return err
+		}
+		return success(w)
+	})
+	s.add("GET /discover/rsshub", true, func(w http.ResponseWriter, r *http.Request) error {
+		q := r.URL.Query()
+		wanted := q.Get("categories")
+		if wanted == "" {
+			wanted = q.Get("category")
+		}
+		output := catalog{}
+		for prefix, item := range s.catalog {
+			if ns := q.Get("namespace"); ns != "" && ns != prefix {
+				continue
+			}
+			if lang := q.Get("lang"); lang != "" && lang != "all" && item.Lang != "" && item.Lang != lang {
+				continue
+			}
+			filtered := map[string]route{}
+			for path, r := range item.Routes {
+				match := wanted == ""
+				for _, category := range r.Categories {
+					for name := range strings.SplitSeq(wanted, ",") {
+						match = match || name == category
+					}
+				}
+				if match {
+					filtered[path] = r
+				}
+			}
+			if len(filtered) > 0 {
+				item.Routes = filtered
+				output[prefix] = item
+			}
+		}
+		return data(w, output)
+	})
+	s.add("GET /discover/rsshub/route", true, func(w http.ResponseWriter, r *http.Request) error {
+		key := "/" + strings.TrimLeft(strings.TrimPrefix(r.URL.Query().Get("route"), rsshub.Prefix), "/")
+		prefix, _, _ := strings.Cut(strings.TrimPrefix(key, "/"), "/")
+		n := s.catalog[prefix]
+		item, exists := n.Routes[key]
+		if !exists {
+			return bad(404, "RSSHub route not found in the local catalog")
+		}
+		host := strings.TrimPrefix(strings.TrimPrefix(n.URL, "https://"), "http://")
+		return data(w, obj{"route": item, "prefix": prefix, "name": n.Name, "description": n.Description, "url": host})
+	})
+	s.add("GET /discover/rsshub-analytics", true, s.analytics)
+}
+func matchRoute(expression, path string) bool {
+	expected, actual := strings.Split(expression, "/"), strings.Split(path, "/")
+	if len(actual) > len(expected) {
+		return false
+	}
+	for i, piece := range expected {
+		if i >= len(actual) {
+			if !strings.HasPrefix(piece, ":") || !strings.HasSuffix(piece, "?") {
+				return false
+			}
+		} else if !strings.HasPrefix(piece, ":") && actual[i] != piece {
+			return false
+		}
+	}
+	return true
+}
+func (s *server) analytics(w http.ResponseWriter, r *http.Request) error {
+	maps, err := s.store.FoloSubscriptions(r.Context(), uid(r))
+	if err != nil {
+		return err
+	}
+	feeds, err := s.store.Feeds(uid(r))
+	if err != nil {
+		return err
+	}
+	type stats struct {
+		Count int   `json:"subscriptionCount"`
+		Top   []obj `json:"topFeeds"`
+	}
+	counts := map[string]*stats{}
+	for _, feed := range feeds {
+		meta := maps[feed.ID]
+		if meta.Logical == nil {
+			continue
+		}
+		path, _, _ := strings.Cut(strings.TrimPrefix(*meta.Logical, rsshub.Prefix), "?")
+		prefix, _, _ := strings.Cut(path, "/")
+		for key := range s.catalog[prefix].Routes {
+			if !matchRoute(key, "/"+path) {
+				continue
+			}
+			if counts[key] == nil {
+				counts[key] = &stats{Top: []obj{}}
+			}
+			record := counts[key]
+			record.Count++
+			if len(record.Top) < 5 {
+				record.Top = append(record.Top, feedModel(feed, meta))
+			}
+		}
+	}
+	return data(w, counts)
+}

@@ -6,17 +6,19 @@ package storage // import "miniflux.app/v2/internal/storage"
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"time"
 )
 
 // Storage handles all operations related to the database.
 type Storage struct {
-	db *sql.DB
+	db          *sql.DB
+	foloRemapMu sync.RWMutex
 }
 
 // NewStorage returns a new Storage.
 func NewStorage(db *sql.DB) *Storage {
-	return &Storage{db}
+	return &Storage{db: db}
 }
 
 // DatabaseVersion returns the version of the database which is in use.
@@ -53,4 +55,10 @@ func (s *Storage) DBSize() (string, error) {
 	}
 
 	return size, nil
+}
+
+// LockFoloRefresh keeps a completed native poll from overwriting an RSSHub remap.
+func (s *Storage) LockFoloRefresh() func() {
+	s.foloRemapMu.RLock()
+	return s.foloRemapMu.RUnlock
 }

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 	"miniflux.app/v2/internal/config"
 	"miniflux.app/v2/internal/proxyrotator"
+	"miniflux.app/v2/internal/rsshub"
 	"miniflux.app/v2/internal/urllib"
 
 	"golang.org/x/net/http/httpproxy"
@@ -33,6 +35,7 @@ const (
 )
 
 var (
+	ErrFoloScope          = errors.New("feed request left the configured base URL")
 	ErrHostnameResolution = errors.New("fetcher: unable to resolve request hostname")
 	ErrPrivateNetworkHost = errors.New("fetcher: refusing to access private network host")
 )
@@ -47,6 +50,7 @@ const (
 )
 
 type RequestBuilder struct {
+	foloScope          *rsshub.Scope
 	headers            http.Header
 	cookie             string
 	cookieSiteHost     string
@@ -134,6 +138,12 @@ func (r *RequestBuilder) WithUsernameAndPassword(username, password, siteURL str
 	return r
 }
 
+// WithFoloScope binds credentials and any private-network exception to one feed base.
+func (r *RequestBuilder) WithFoloScope(scope *rsshub.Scope) *RequestBuilder {
+	r.foloScope = scope
+	return r
+}
+
 func (r *RequestBuilder) WithProxyRotator(proxyRotator *proxyrotator.ProxyRotator) *RequestBuilder {
 	r.proxyRotator = proxyRotator
 	return r
@@ -214,6 +224,7 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 	routingTransport := &proxyRoutingTransport{
 		selectProxy: httpproxy.FromEnvironment().ProxyFunc(),
 		trustProxy:  true,
+		foloScope:   r.foloScope,
 	}
 
 	if clientProxyURL != nil {
@@ -243,6 +254,28 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 		}
 	}
 
+	scopedDialer := *directDialer
+	if r.foloScope != nil && r.foloScope.Private {
+		scopedDialer.Control = func(network, address string, conn syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				return err
+			}
+			ip = ip.Unmap()
+			if ip.IsPrivate() || ip.IsLoopback() {
+				return nil
+			}
+			if urllib.IsNonPublicIP(net.ParseIP(host)) {
+				return ErrPrivateNetworkHost
+			}
+			return nil
+		}
+	}
+
 	transport := &http.Transport{
 		// A request without a route is sent directly, through the guarded dialer.
 		Proxy: func(req *http.Request) (*url.URL, error) {
@@ -266,6 +299,9 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 				return proxyDialer.DialContext(ctx, network, addr)
 			}
 
+			if route.foloPrivateDial {
+				return scopedDialer.DialContext(ctx, network, addr)
+			}
 			return directDialer.DialContext(ctx, network, addr)
 		}
 	}
@@ -461,6 +497,7 @@ type proxyRouteContextKey struct{}
 
 // proxyRoute is the proxy selected for a single request of a redirect chain.
 type proxyRoute struct {
+	foloPrivateDial    bool
 	proxyURL           *url.URL
 	trustedDialAddress string
 	err                error
@@ -468,17 +505,35 @@ type proxyRoute struct {
 
 // proxyRoutingTransport selects the proxy of each request and records it in the request context.
 type proxyRoutingTransport struct {
+	foloScope   *rsshub.Scope
 	transport   *http.Transport
 	selectProxy func(*url.URL) (*url.URL, error)
 	trustProxy  bool
 }
 
 func (t *proxyRoutingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.foloScope != nil && !rsshub.Within(req.URL, t.foloScope.Base) {
+		return nil, ErrFoloScope
+	}
 	proxyURL, err := t.selectProxy(req.URL)
-	route := proxyRoute{proxyURL: proxyURL, err: err}
+	route := proxyRoute{proxyURL: proxyURL, err: err,
+		foloPrivateDial: proxyURL == nil && t.foloScope != nil && t.foloScope.Private}
 	if err == nil && t.trustProxy {
 		route.trustedDialAddress = normalizeProxyDialAddress(proxyURL)
 	}
 
-	return t.transport.RoundTrip(req.WithContext(context.WithValue(req.Context(), proxyRouteContextKey{}, route)))
+	request := req.WithContext(context.WithValue(req.Context(), proxyRouteContextKey{}, route))
+	if t.foloScope != nil && t.foloScope.Key != "" {
+		target := *request.URL
+		query := target.Query()
+		query.Set("key", t.foloScope.Key)
+		target.RawQuery = query.Encode()
+		request.URL = &target
+	}
+	response, err := t.transport.RoundTrip(request)
+	if response != nil && t.foloScope != nil {
+		// The access key belongs to this request only, never to the persisted feed URL.
+		response.Request = req
+	}
+	return response, err
 }
