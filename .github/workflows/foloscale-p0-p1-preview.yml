@@ -15,7 +15,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/eirawalker/miniflux-folo
   CANDIDATE_TAG: v0.1.0-p0-p1.rc.20261231.1
-  SERVER_COMMIT: 538ecea4
+  SERVER_COMMIT: 538ecea4562010c3143e54b9146499296b9a089a
 
 jobs:
   publish:
