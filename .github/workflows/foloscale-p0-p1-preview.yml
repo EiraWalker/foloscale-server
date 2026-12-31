@@ -1,0 +1,82 @@
+name: Publish FoloScale P0/P1 candidate
+
+on:
+  push:
+    branches: [preview/foloscale-p0-p1-20261231-1]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: foloscale-p0-p1-20261231-1
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/eirawalker/miniflux-folo
+  CANDIDATE_TAG: v0.1.0-p0-p1.rc.20261231.1
+  SERVER_COMMIT: 538ecea4
+
+jobs:
+  publish:
+    if: github.repository == 'EiraWalker/miniflux-folo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SERVER_COMMIT }}
+          persist-credentials: false
+      - uses: ./.github/actions/foloscale-client
+      - name: Build the locked Web client
+        working-directory: ${{ runner.temp }}/folo-client
+        env:
+          VITE_API_URL: https://api.folo.is
+          VITE_WEB_URL: https://app.folo.is
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          pnpm --filter Folo build:web
+          node scripts/prepare-foloscale-web.mjs
+          test -s apps/desktop/out/web/index.html
+          cp LICENSE apps/desktop/out/web/LICENSE
+          printf 'Corresponding source: https://github.com/EiraWalker/folo-client/tree/%s\n' "$(git rev-parse HEAD)" > apps/desktop/out/web/SOURCE.txt
+      - uses: docker/setup-buildx-action@v4
+      - name: Build and smoke-test the Compose image
+        run: |
+          ref="$IMAGE:$CANDIDATE_TAG"
+          docker buildx build --load --platform linux/amd64 --tag "$ref" \
+            --build-context "folo-web=$RUNNER_TEMP/folo-client/apps/desktop/out/web" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "io.github.eirawalker.foloscale.client-revision=$(cat deploy/client.lock)" .
+          deploy/test-container.sh "$ref"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the candidate tag
+        run: |
+          ref="$IMAGE:$CANDIDATE_TAG"
+          if docker manifest inspect "$ref" > "$RUNNER_TEMP/manifest-check.log" 2>&1; then
+            echo "Candidate tag already exists"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/manifest-check.log"
+          grep -Eqi 'manifest unknown|not found|no such manifest' "$RUNNER_TEMP/manifest-check.log"
+          docker push "$ref" | tee "$RUNNER_TEMP/candidate-push.log"
+          digest="$(sed -nE 's/^.*digest: (sha256:[a-f0-9]{64}).*$/\1/p' "$RUNNER_TEMP/candidate-push.log")"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'IMAGE=%s\nDIGEST=%s\nSERVER_COMMIT=%s\nCLIENT_COMMIT=%s\n' \
+            "$ref" "$digest" "$(git rev-parse HEAD)" "$(cat deploy/client.lock)" | tee "$RUNNER_TEMP/PUBLISHED"
+          public_config="$(mktemp -d)"
+          DOCKER_CONFIG="$public_config" docker manifest inspect "$IMAGE@$digest" > "$RUNNER_TEMP/manifest.json"
+          test -s "$RUNNER_TEMP/manifest.json"
+          cat "$RUNNER_TEMP/PUBLISHED" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: foloscale-candidate-image-metadata
+          path: |
+            ${{ runner.temp }}/PUBLISHED
+            ${{ runner.temp }}/manifest.json
+            deploy/compose.yaml
+          if-no-files-found: error
