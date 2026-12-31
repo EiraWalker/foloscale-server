@@ -339,7 +339,6 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 		}
 		originalFeed.EtagHeader = responseHandler.ETag()
 		originalFeed.LastModifiedHeader = responseHandler.LastModified()
-
 	} else {
 		slog.Debug("Feed not modified",
 			slog.Int64("user_id", userID),

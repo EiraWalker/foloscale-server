@@ -237,7 +237,6 @@ func (s *Storage) CreateFoloRSSHubFeed(ctx context.Context, feed *model.Feed, it
 func putFoloSubscription(ctx context.Context, db interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, item FoloSubscription) error {
-
 	_, err := db.ExecContext(ctx, `INSERT INTO folo_subscriptions(feed_id,user_id,logical_url,instance_id,inherit_primary,label,view,is_private)
  SELECT id,user_id,$3,$4,$5,$6,$7,$8 FROM feeds WHERE user_id=$1 AND id=$2
  ON CONFLICT(feed_id) DO UPDATE SET logical_url=EXCLUDED.logical_url,instance_id=EXCLUDED.instance_id,

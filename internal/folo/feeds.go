@@ -233,7 +233,7 @@ func feedFailure(err *locale.LocalizedErrorWrapper) error {
 		return bad(502, original.Error())
 	}
 	if errors.Is(original, feedhandler.ErrRSSHubUnconfigured) {
-		return bad(422, original.Error())
+		return bad(422, "Configure an RSSHub instance first")
 	}
 	var network net.Error
 	if errors.As(original, &network) && network.Timeout() {

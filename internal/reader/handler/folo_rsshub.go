@@ -27,7 +27,7 @@ type RSSHubResult struct {
 }
 
 var ErrRSSHubFetch = errors.New("RSSHub could not fetch the feed")
-var ErrRSSHubUnconfigured = errors.New("Configure an RSSHub instance first")
+var ErrRSSHubUnconfigured = errors.New("no RSSHub instance configured")
 
 // FetchRSSHub tries an ordered snapshot. The credentials and URL for an attempt
 // belong to that provider only. Conditional requests are intentionally omitted,
