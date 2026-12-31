@@ -266,7 +266,7 @@ func (s *Storage) FoloSettings(ctx context.Context, user int64) ([]FoloSetting, 
 	return settings, rows.Err()
 }
 
-var ErrFoloSettingsVersion = errors.New("Folo settings version conflict")
+var ErrFoloSettingsVersion = errors.New("settings version conflict")
 
 func (s *Storage) PutFoloSettings(ctx context.Context, user int64, tab string, patch []byte, expected *int64) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
