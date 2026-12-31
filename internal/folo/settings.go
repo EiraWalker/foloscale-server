@@ -5,10 +5,13 @@ package folo
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+
+	"miniflux.app/v2/internal/storage"
 )
 
 type settingValidator func(json.RawMessage) bool
@@ -196,18 +199,33 @@ func (s *server) patchSettings(w http.ResponseWriter, r *http.Request) error {
 	if request == nil {
 		return bad(422, "Invalid settings request")
 	}
+	var expected *int64
+	if value, ok := request["expectedVersion"]; ok {
+		version, err := strconv.ParseInt(string(value), 10, 64)
+		if err != nil || version < 0 || version > maxSyncID {
+			return bad(422, "Invalid expectedVersion")
+		}
+		expected = &version
+	}
 	patch, err := safeSettingPatch(tab, request)
 	if err != nil {
 		return err
 	}
+	var raw []byte
 	if len(patch) != 0 {
-		raw, err := json.Marshal(patch)
+		raw, err = json.Marshal(patch)
 		if err != nil {
 			return err
 		}
-		if err := s.store.PutFoloSettings(r.Context(), uid(r), tab, raw); err != nil {
-			return err
-		}
 	}
-	return s.syncAck(w, r, obj{})
+	version, err := s.store.PutFoloSettings(r.Context(), uid(r), tab, raw, expected)
+	if errors.Is(err, storage.ErrFoloSettingsVersion) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		return wire(w, obj{"code": http.StatusConflict, "message": "Settings changed since they were loaded", "version": version})
+	}
+	if err != nil {
+		return err
+	}
+	return s.syncAck(w, r, obj{"version": version})
 }

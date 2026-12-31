@@ -11,3 +11,16 @@ Server base `66daf4a3` (`main`). Client base `c32cbc205` (`foloscale-dev`, the d
 | P1 device sync | Store sync engine and settings queue, `sync/state`, `sync/delta`, `settings` | Stub. Sync returns 404 and settings are empty. | Repeat and paginate deltas, reconnect, cursor reset, concurrent writes, and persistent read/star/settings after restart. |
 | P1 RSSHub instances | RSSHub settings and Discover, `rsshub`, `rsshub/use`, `subscriptions` | Partial. Multiple records exist. Changing the default remaps existing feeds. | Two mock instances with distinct credentials, explicit binding, future-only defaults, secret isolation, and status/failure. |
 | Out of scope | Push delivery, official registration, social, payments, wallet and AI services | External or unsupported. | Self-hosted navigation must reflect availability. |
+
+## Verification
+
+- Repository bases were verified against their remote refs. The pre-existing server publish workflow and Web/Windows client workflow completed successfully on the bases. [Server baseline](https://github.com/EiraWalker/miniflux-folo/actions/runs/52865571181) · [Client baseline](https://github.com/EiraWalker/folo-client/actions/runs/52854219651)
+- Linux Go tests passed with an isolated PostgreSQL 17 database. The Folo compatibility tests also passed against PostgreSQL 11. Set both `FOLOSCALE_TEST_DATABASE_URL` and `TEST_FOLO_DATABASE_URL` to a disposable database to enable discovery, media, and sync integration tests during `go test -timeout 160s ./...`.
+- Isolated Chromium runs verified local username sign-in, command-line session interoperability, Bilibili Radar discovery and preview, and a decoded cover in Videos. A separate WAV smoke test verified playback and an independent Chromium profile resuming from saved progress.
+- The source build and verification use the existing [server PR](https://github.com/EiraWalker/miniflux-folo/pull/3) and [client PR](https://github.com/EiraWalker/folo-client/pull/1). The client workflow exercises installed Windows Electron on a real Windows runner. The full browser and Windows outcomes are recorded with their run links in the PRs.
+
+## Deployment and provider behavior
+
+- RSSHub site rules that depend on unsupplied parameters require input in the route form. Functions in upstream Radar metadata are unavailable in JSON. Like upstream Radar's published rules, FoloScale uses the declarative route template for those entries.
+- OPML preserves logical RSSHub addresses and supported presentation metadata. Import chooses the active instance. Instance access keys are kept out of OPML.
+- Video embeds depend on each provider and deployment. The video layout offers the original-site link for opening the original in the system browser. Notifications is a reading view, with push delivery outside this change.

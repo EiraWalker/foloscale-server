@@ -266,8 +266,30 @@ func (s *Storage) FoloSettings(ctx context.Context, user int64) ([]FoloSetting, 
 	return settings, rows.Err()
 }
 
-func (s *Storage) PutFoloSettings(ctx context.Context, user int64, tab string, patch []byte) error {
-	_, err := s.db.ExecContext(ctx, `
+var ErrFoloSettingsVersion = errors.New("Folo settings version conflict")
+
+func (s *Storage) PutFoloSettings(ctx context.Context, user int64, tab string, patch []byte, expected *int64) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	// The lock also covers a tab that does not have a row to lock yet.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(194347238, $1::integer)`, user); err != nil {
+		return 0, err
+	}
+	var version int64
+	err = tx.QueryRowContext(ctx, `SELECT version FROM folo_settings WHERE user_id=$1 AND tab=$2`, user, tab).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if expected != nil && *expected != version {
+		return version, ErrFoloSettingsVersion
+	}
+	if len(patch) == 0 {
+		return version, tx.Commit()
+	}
+	err = tx.QueryRowContext(ctx, `
 		WITH changed AS (
 			INSERT INTO folo_settings(user_id,tab,payload,updated_at)
 			VALUES ($1,$2,$3::jsonb,date_trunc('milliseconds',clock_timestamp()))
@@ -277,10 +299,15 @@ func (s *Storage) PutFoloSettings(ctx context.Context, user int64, tab string, p
 				version=folo_settings.version+1
 			WHERE folo_settings.payload IS DISTINCT FROM folo_settings.payload || EXCLUDED.payload
 			RETURNING user_id,tab,payload,updated_at,version
+		), recorded AS (
+			INSERT INTO folo_sync_log(user_id,model,model_id,action,payload)
+			SELECT user_id,'setting',tab,'U',jsonb_build_object('payload',payload,'updatedAt',updated_at,'version',version)
+			FROM changed
 		)
-		INSERT INTO folo_sync_log(user_id,model,model_id,action,payload)
-		SELECT user_id,'setting',tab,'U',jsonb_build_object('payload',payload,'updatedAt',updated_at,'version',version)
-		FROM changed
-	`, user, tab, patch)
-	return err
+		SELECT version FROM changed
+	`, user, tab, patch).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	return version, tx.Commit()
 }

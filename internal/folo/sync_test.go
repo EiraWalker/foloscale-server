@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -150,8 +151,26 @@ func TestFoloSyncPostgres(t *testing.T) {
 	request("POST", "/reads", firstDevice, fmt.Sprintf(`{"entryIds":[%q]}`, entryID), 200)
 	request("POST", "/collections", secondDevice, fmt.Sprintf(`{"entryId":%q}`, entryID), 200)
 	exec("UPDATE categories SET title='News' WHERE id=$1", category)
-	request("PATCH", "/settings/general", firstDevice, `{"unreadOnly":true,"apiKey":"server-secret"}`, 200)
-	request("PATCH", "/settings/general", secondDevice, `{"dimRead":true}`, 200)
+	settingsPath := "/settings/general"
+	beforeSettings := head()
+	if reply := request("PATCH", settingsPath, firstDevice, `{"expectedVersion":1,"unreadOnly":true}`, 409); !strings.Contains(string(reply), `"version":0`) {
+		t.Fatalf("missing tab conflict = %s", reply)
+	}
+	if head() != beforeSettings {
+		t.Fatal("a conflicting create advanced the head")
+	}
+	if reply := request("PATCH", settingsPath, firstDevice, `{"expectedVersion":0,"unreadOnly":true,"apiKey":"server-secret"}`, 200); !strings.Contains(string(reply), `"version":1`) {
+		t.Fatalf("created settings = %s", reply)
+	}
+	beforeConflict := head()
+	if reply := request("PATCH", settingsPath, secondDevice, `{"expectedVersion":0,"dimRead":true,"renderMarkUnread":true}`, 409); !strings.Contains(string(reply), `"version":1`) {
+		t.Fatalf("stale tab conflict = %s", reply)
+	}
+	if head() != beforeConflict {
+		t.Fatal("a conflicting update advanced the head")
+	}
+	request("PATCH", settingsPath, secondDevice, `{"expectedVersion":1,"dimRead":true}`, 200)
+	request("PATCH", settingsPath, secondDevice, `{"expectedVersion":-1,"dimRead":false}`, 422)
 	request("PATCH", "/settings/ai", secondDevice, `{"byok":{"apiKey":"server-secret"}}`, 404)
 	page, rawPage := delta(secondDevice, initial, 2)
 	_, repeated := delta(secondDevice, initial, 2)
@@ -218,7 +237,7 @@ func TestFoloSyncPostgres(t *testing.T) {
 	settings := request("GET", "/settings", secondDevice, "", 200)
 	if !strings.Contains(string(settings), `"versions":{"general":2}`) ||
 		!strings.Contains(string(settings), `"dimRead":true`) || !strings.Contains(string(settings), `"unreadOnly":true`) ||
-		strings.Contains(string(settings), "server-secret") {
+		strings.Contains(string(settings), "server-secret") || strings.Contains(string(settings), "renderMarkUnread") {
 		t.Fatalf("stored settings = %s", settings)
 	}
 	reads := request("GET", "/reads", secondDevice, "", 200)
@@ -247,5 +266,45 @@ func TestFoloSyncPostgres(t *testing.T) {
 	request("DELETE", "/collections", secondDevice, fmt.Sprintf(`{"entryId":%q}`, entryID), 200)
 	if expired, _ := delta(secondDevice, initial, 10); !expired.Reset {
 		t.Fatalf("expired cursor did not reset: %+v", expired)
+	}
+
+	// Both devices try to create the same missing tab at version zero. One wins,
+	// and the other must observe the version it lost to without changing state.
+	var expected int64
+	begin := make(chan struct{})
+	type outcome struct {
+		version int64
+		err     error
+	}
+	done := make(chan outcome, 2)
+	for _, patch := range []string{`{"wideMode":true}`, `{"hideExtraBadge":true}`} {
+		go func() {
+			<-begin
+			version, err := store.PutFoloSettings(context.Background(), user, "appearance", []byte(patch), &expected)
+			done <- outcome{version, err}
+		}()
+	}
+	close(begin)
+	var successes, conflicts int
+	for range 2 {
+		result := <-done
+		if result.version != 1 {
+			t.Fatalf("racing settings write = %+v", result)
+		}
+		switch {
+		case result.err == nil:
+			successes++
+		case errors.Is(result.err, storage.ErrFoloSettingsVersion):
+			conflicts++
+		default:
+			t.Fatal(result.err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("settings race: %d successes, %d conflicts", successes, conflicts)
+	}
+	appearance := request("GET", "/settings?tab=appearance", secondDevice, "", 200)
+	if strings.Contains(string(appearance), "wideMode") == strings.Contains(string(appearance), "hideExtraBadge") {
+		t.Fatalf("exactly one racing patch must persist: %s", appearance)
 	}
 }
