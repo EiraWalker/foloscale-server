@@ -265,6 +265,18 @@ func feedFailure(err *locale.LocalizedErrorWrapper) error {
 	if errors.Is(original, fetcher.ErrPrivateNetworkHost) || errors.Is(original, fetcher.ErrFoloScope) {
 		return bad(422, "Feed destination is not allowed")
 	}
+	switch err.TranslationKey() {
+	case "error.http_not_authorized", "error.http_forbidden":
+		return bad(422, "The feed server denied access. Check the feed credentials or RSSHub instance key.")
+	case "error.http_resource_not_found":
+		return bad(404, "The feed or RSSHub route does not exist on the selected server")
+	case "error.http_too_many_requests":
+		return bad(429, "The feed server is rate limiting requests. Try again later.")
+	case "error.http_gateway_timeout", "error.network_timeout":
+		return bad(504, "Feed request timed out")
+	case "error.unable_to_parse_feed", "error.feed_format_not_detected", "error.unable_to_parse_html_document":
+		return bad(422, "Miniflux could not recognize a feed at this address")
+	}
 	return bad(502, "Miniflux could not fetch or parse the feed")
 }
 func (s *server) subscribe(ctx context.Context, user int64, input feedChange) (*model.Feed, storage.FoloSubscription, bool, error) {

@@ -4,10 +4,12 @@ package folo
 
 import (
 	"encoding/xml"
+	"errors"
 	"net/url"
 	"strings"
 	"testing"
 
+	"miniflux.app/v2/internal/locale"
 	"miniflux.app/v2/internal/rsshub"
 )
 
@@ -82,5 +84,20 @@ func TestOPMLPreservesViewAndCategory(t *testing.T) {
 	if item.View != 3 || optional(item.Category) != "Creators" || !yes(item.Private) ||
 		!yes(item.Hidden) || item.URL != "rsshub://bilibili/user/video/946974" {
 		t.Fatalf("unexpected OPML metadata: %+v", item)
+	}
+}
+
+func TestFeedFailureKeepsUpstreamCredentialsPrivate(t *testing.T) {
+	for key, expected := range map[string]int{
+		"error.http_forbidden":          422,
+		"error.http_resource_not_found": 404,
+		"error.http_too_many_requests":  429,
+		"error.http_gateway_timeout":    504,
+	} {
+		var actual problem
+		err := feedFailure(locale.NewLocalizedErrorWrapper(errors.New("synthetic upstream secret"), key))
+		if !errors.As(err, &actual) || actual.status != expected || strings.Contains(actual.message, "synthetic upstream secret") {
+			t.Errorf("%s returned %v", key, err)
+		}
 	}
 }
