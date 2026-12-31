@@ -38,13 +38,14 @@ func WebHost(next, api http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(r.Host)
 		if !hosts[host] && !apiHosts[host] || strings.HasPrefix(r.URL.Path, "/folo/") ||
-			strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/readyz" || r.URL.Path == "/readiness" {
+			strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/feed-icon/") ||
+			r.URL.Path == "/readyz" || r.URL.Path == "/readiness" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		if !hosts[host] || strings.HasPrefix(r.URL.Path, "/better-auth/") || r.Method == http.MethodOptions ||
-			!(strings.Contains(r.Header.Get("Accept"), "text/html") ||
-				path.Ext(r.URL.Path) != "" && r.Method == http.MethodGet) {
+			!strings.Contains(r.Header.Get("Accept"), "text/html") &&
+				(path.Ext(r.URL.Path) == "" || r.Method != http.MethodGet) {
 			api.ServeHTTP(w, r)
 			return
 		}

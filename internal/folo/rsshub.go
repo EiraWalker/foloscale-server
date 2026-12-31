@@ -3,9 +3,7 @@ package folo
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -16,8 +14,11 @@ import (
 	"miniflux.app/v2/internal/storage"
 )
 
-//go:embed routes.json
-var starterCatalog []byte
+type radarRule struct {
+	Title  string   `json:"title"`
+	Source []string `json:"source"`
+	Target string   `json:"target"`
+}
 
 type route struct {
 	Path        string            `json:"path"`
@@ -29,6 +30,7 @@ type route struct {
 	Maintainers []string          `json:"maintainers"`
 	Parameters  map[string]string `json:"parameters"`
 	View        *int              `json:"view,omitempty"`
+	Radar       []radarRule       `json:"radar,omitempty"`
 }
 type namespace struct {
 	Name        string           `json:"name"`
@@ -44,6 +46,11 @@ type rawRoute struct {
 	Name, Description, Location, Example string
 	Categories, Maintainers              []string
 	View                                 *int
+	Radar                                []struct {
+		Title  string
+		Source []string
+		Target json.RawMessage
+	}
 }
 
 func parseCatalog(bytes []byte) (catalog, error) {
@@ -86,30 +93,27 @@ func parseCatalog(bytes []byte) (catalog, error) {
 				if local == "" {
 					local = "/"
 				}
+				rules := []radarRule{}
+				for _, rule := range item.Radar {
+					var target string
+					_ = json.Unmarshal(rule.Target, &target)
+					rules = append(rules, radarRule{Title: rule.Title, Source: rule.Source, Target: target})
+				}
 				n.Routes[prefix+local] = route{Path: local, Name: item.Name, Description: item.Description, Location: item.Location, Example: item.Example,
-					Categories: append([]string{}, item.Categories...), Maintainers: append([]string{}, item.Maintainers...), Parameters: args, View: item.View}
+					Categories: append([]string{}, item.Categories...), Maintainers: append([]string{}, item.Maintainers...), Parameters: args, View: item.View, Radar: rules}
 			}
 		}
 		out[key] = n
 	}
 	return out, nil
 }
-func loadCatalog(path string) catalog {
-	if path != "" {
-		bytes, err := os.ReadFile(path)
-		if err == nil {
-			if loaded, err := parseCatalog(bytes); err == nil {
-				return loaded
-			}
-		}
-		slog.Warn("Invalid Folo route catalog, using the bundled catalog")
-	}
-	loaded, _ := parseCatalog(starterCatalog)
-	return loaded
-}
 func wireHub(h storage.FoloHub) obj {
-	return obj{"id": idOf(hubKind, h.ID), "ownerUserId": idOf(userKind, h.UserID), "price": 0, "userLimit": nil, "description": nil,
-		"errorMessage": nil, "errorAt": nil, "userCount": 1, "owner": nil}
+	id := idOf(hubKind, h.ID)
+	if h.ID == 0 {
+		id = "server"
+	}
+	return obj{"id": id, "ownerUserId": idOf(userKind, h.UserID), "price": 0, "userLimit": nil, "description": nil,
+		"errorMessage": nil, "errorAt": nil, "userCount": 1, "owner": nil, "baseUrl": h.Base, "hasAccessKey": h.Key != "", "managed": h.ID == 0}
 }
 func (s *server) hub(ctx context.Context, user int64, wireID string) (*storage.FoloHub, error) {
 	id, err := readID(hubKind, wireID)
@@ -187,20 +191,11 @@ func (s *server) registerRSSHub() {
 			}
 		}
 		key := optional(req.AccessKey)
-		if hub != nil && req.AccessKey == nil {
+		if hub != nil && req.AccessKey == nil && hub.Base == base.String() {
 			key = hub.Key
 		}
-		scope, err := rsshub.InstanceScope(base, key)
-		if err != nil {
-			return bad(422, err.Error())
-		}
-		response, err := fetcher.NewRequestBuilder().WithTimeout(config.Opts.HTTPClientTimeout()).WithFoloScope(scope).ExecuteRequest(base.String())
-		if err != nil {
-			return bad(502, "RSSHub connection failed")
-		}
-		response.Body.Close()
-		if response.StatusCode < 200 || response.StatusCode >= 400 {
-			return bad(502, "RSSHub connection failed")
+		if err := checkHub(base.String(), key); err != nil {
+			return err
 		}
 		if hub == nil {
 			err = s.store.CreateFoloHub(r.Context(), user, base.String(), key)
@@ -222,19 +217,40 @@ func (s *server) registerRSSHub() {
 			return err
 		}
 		out := []obj{}
+		if base := os.Getenv("FOLO_RSSHUB_BASE_URL"); base != "" {
+			out = append(out, wireHub(storage.FoloHub{UserID: uid(r), Base: base, Key: os.Getenv("FOLO_RSSHUB_ACCESS_KEY")}))
+		}
 		for _, hub := range hubs {
 			out = append(out, wireHub(hub))
 		}
 		return data(w, out)
 	})
 	s.add("GET /rsshub", true, func(w http.ResponseWriter, r *http.Request) error {
-		hub, err := s.hub(r.Context(), uid(r), r.URL.Query().Get("id"))
+		hub, err := s.chooseHub(r.Context(), uid(r), r.URL.Query().Get("id"))
 		if err != nil {
 			return err
 		}
+		if hub == nil {
+			return bad(404, "RSSHub instance not found")
+		}
 		instance := wireHub(*hub)
-		instance["baseUrl"], instance["accessKey"], instance["createdAt"] = hub.Base, nullString(hub.Key), iso(hub.Created)
+		if !hub.Created.IsZero() {
+			instance["createdAt"] = iso(hub.Created)
+		}
 		return data(w, obj{"instance": instance, "purchase": nil})
+	})
+	s.add("GET /rsshub/check", true, func(w http.ResponseWriter, r *http.Request) error {
+		hub, err := s.chooseHub(r.Context(), uid(r), r.URL.Query().Get("id"))
+		if err != nil {
+			return err
+		}
+		if hub == nil {
+			return bad(404, "RSSHub instance not found")
+		}
+		if err := checkHub(hub.Base, hub.Key); err != nil {
+			return err
+		}
+		return data(w, obj{"reachable": true})
 	})
 	s.add("POST /rsshub/use", true, func(w http.ResponseWriter, r *http.Request) error {
 		var req struct{ ID *string }
@@ -247,14 +263,18 @@ func (s *server) registerRSSHub() {
 		var chosen *storage.FoloHub
 		var err error
 		if req.ID != nil {
-			chosen, err = s.hub(r.Context(), user, *req.ID)
+			chosen, err = s.chooseHub(r.Context(), user, *req.ID)
 		} else if address := os.Getenv("FOLO_RSSHUB_BASE_URL"); address != "" {
 			chosen = &storage.FoloHub{Base: address, Key: os.Getenv("FOLO_RSSHUB_ACCESS_KEY")}
 		}
 		if err != nil {
 			return err
 		}
-		if err = s.remap(r.Context(), user, chosen, nil, true); err != nil {
+		var selected *int64
+		if chosen != nil && chosen.ID > 0 {
+			selected = &chosen.ID
+		}
+		if err = s.store.RemapFoloFeeds(r.Context(), user, selected, true, nil, nil); err != nil {
 			return err
 		}
 		return success(w)
@@ -269,6 +289,7 @@ func (s *server) registerRSSHub() {
 			out["usage"] = obj{"id": idOf(hubKind, hub.ID), "rsshubId": idOf(hubKind, hub.ID), "userId": idOf(userKind, hub.UserID)}
 		} else if hub != nil {
 			out["defaultBaseUrl"] = hub.Base
+			out["usage"] = obj{"id": "server", "rsshubId": "server", "userId": idOf(userKind, uid(r))}
 		}
 		return data(w, out)
 	})
@@ -285,7 +306,7 @@ func (s *server) registerRSSHub() {
 		}
 		err = s.store.DeleteFoloHub(r.Context(), uid(r), hub.ID)
 		if errorKind(err) == "23503" {
-			return bad(409, "Switch RSSHub instances before deleting this one")
+			return bad(409, "Remove its subscriptions before deleting this instance")
 		}
 		if err != nil {
 			return err
@@ -298,8 +319,12 @@ func (s *server) registerRSSHub() {
 		if wanted == "" {
 			wanted = q.Get("category")
 		}
+		routes, err := s.routeCatalog(r.Context(), uid(r), q.Get("instanceId"))
+		if err != nil {
+			return err
+		}
 		output := catalog{}
-		for prefix, item := range s.catalog {
+		for prefix, item := range routes {
 			if ns := q.Get("namespace"); ns != "" && ns != prefix {
 				continue
 			}
@@ -314,7 +339,8 @@ func (s *server) registerRSSHub() {
 						match = match || name == category
 					}
 				}
-				if match {
+				search := strings.ToLower(strings.TrimSpace(q.Get("keyword")))
+				if match && (search == "" || strings.Contains(strings.ToLower(path+" "+r.Name+" "+item.Name+" "+r.Description), search)) {
 					filtered[path] = r
 				}
 			}
@@ -328,7 +354,11 @@ func (s *server) registerRSSHub() {
 	s.add("GET /discover/rsshub/route", true, func(w http.ResponseWriter, r *http.Request) error {
 		key := "/" + strings.TrimLeft(strings.TrimPrefix(r.URL.Query().Get("route"), rsshub.Prefix), "/")
 		prefix, _, _ := strings.Cut(strings.TrimPrefix(key, "/"), "/")
-		n := s.catalog[prefix]
+		routes, err := s.routeCatalog(r.Context(), uid(r), r.URL.Query().Get("instanceId"))
+		if err != nil {
+			return err
+		}
+		n := routes[prefix]
 		item, exists := n.Routes[key]
 		if !exists {
 			return bad(404, "RSSHub route not found in the local catalog")
@@ -355,6 +385,10 @@ func matchRoute(expression, path string) bool {
 	return true
 }
 func (s *server) analytics(w http.ResponseWriter, r *http.Request) error {
+	routes, err := s.routeCatalog(r.Context(), uid(r), "")
+	if err != nil {
+		return err
+	}
 	maps, err := s.store.FoloSubscriptions(r.Context(), uid(r))
 	if err != nil {
 		return err
@@ -375,7 +409,7 @@ func (s *server) analytics(w http.ResponseWriter, r *http.Request) error {
 		}
 		path, _, _ := strings.Cut(strings.TrimPrefix(*meta.Logical, rsshub.Prefix), "?")
 		prefix, _, _ := strings.Cut(path, "/")
-		for key := range s.catalog[prefix].Routes {
+		for key := range routes[prefix].Routes {
 			if !matchRoute(key, "/"+path) {
 				continue
 			}
@@ -390,4 +424,39 @@ func (s *server) analytics(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	return data(w, counts)
+}
+
+func checkHub(address, key string) error {
+	base, err := rsshub.Base(address)
+	if err != nil {
+		return bad(422, "Invalid RSSHub base URL")
+	}
+	scope, err := rsshub.InstanceScope(base, key)
+	if err != nil {
+		return bad(422, err.Error())
+	}
+	catalogURL, err := rsshub.Resolve("rsshub://api/namespace", base)
+	if err != nil {
+		return bad(422, "Invalid RSSHub base URL")
+	}
+	builder := fetcher.NewRequestBuilder().WithTimeout(config.Opts.HTTPClientTimeout()).WithFoloScope(scope)
+	response, err := builder.ExecuteRequest(catalogURL.String())
+	if err != nil {
+		return bad(502, "Could not reach the RSSHub instance")
+	}
+	if response.StatusCode == http.StatusNotFound {
+		response.Body.Close()
+		response, err = builder.ExecuteRequest(base.String())
+		if err != nil {
+			return bad(502, "Could not reach the RSSHub instance")
+		}
+	}
+	defer response.Body.Close()
+	if response.StatusCode == 401 || response.StatusCode == 403 {
+		return bad(422, "The RSSHub instance rejected the configured access key")
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return bad(502, "The RSSHub instance health check failed")
+	}
+	return nil
 }

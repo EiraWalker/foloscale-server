@@ -51,6 +51,7 @@ const (
 
 type RequestBuilder struct {
 	foloScope          *rsshub.Scope
+	resourceContext    context.Context
 	headers            http.Header
 	cookie             string
 	cookieSiteHost     string
@@ -144,6 +145,18 @@ func (r *RequestBuilder) WithFoloScope(scope *rsshub.Scope) *RequestBuilder {
 	return r
 }
 
+// WithFoloPublicResource applies the direct-dial network guard to a Folo image
+// or reader request. Only an explicit, credential-free private scope may make
+// an exception. Environment and feed proxies do not handle these requests.
+func (r *RequestBuilder) WithFoloPublicResource(ctx context.Context, privateScope *rsshub.Scope) *RequestBuilder {
+	r.resourceContext = ctx
+	r.foloScope = nil
+	if privateScope != nil && privateScope.Private {
+		r.foloScope = &rsshub.Scope{Base: privateScope.Base, Private: true}
+	}
+	return r
+}
+
 func (r *RequestBuilder) WithProxyRotator(proxyRotator *proxyrotator.ProxyRotator) *RequestBuilder {
 	r.proxyRotator = proxyRotator
 	return r
@@ -225,6 +238,7 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 		selectProxy: httpproxy.FromEnvironment().ProxyFunc(),
 		trustProxy:  true,
 		foloScope:   r.foloScope,
+		foloPublic:  r.resourceContext != nil,
 	}
 
 	if clientProxyURL != nil {
@@ -232,12 +246,15 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 		routingTransport.selectProxy = func(*url.URL) (*url.URL, error) { return clientProxyURL, nil }
 		routingTransport.trustProxy = proxySource != proxySourceFeed || allowPrivateFeedProxy
 	}
+	if r.resourceContext != nil {
+		routingTransport.selectProxy = func(*url.URL) (*url.URL, error) { return nil, nil }
+	}
 
 	// Perform the private-network check inside the dialer's Control callback,
 	// which fires after DNS resolution but before the TCP connection is made.
 	// This eliminates TOCTOU / DNS-rebinding vulnerabilities: the resolved IP
 	// that is checked is exactly the IP that will be connected to.
-	allowPrivateNetworks := config.Opts == nil || config.Opts.FetcherAllowPrivateNetworks()
+	allowPrivateNetworks := r.resourceContext == nil && (config.Opts == nil || config.Opts.FetcherAllowPrivateNetworks())
 	if !allowPrivateNetworks {
 		directDialer.Control = func(network, address string, c syscall.RawConn) error {
 			host, _, err := net.SplitHostPort(address)
@@ -341,11 +358,28 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 			return http.ErrUseLastResponse
 		}
 	}
+	if r.resourceContext != nil && !r.withoutRedirects {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("fetcher: too many resource redirects")
+			}
+			if req.URL.Hostname() != via[0].URL.Hostname() || r.headers.Get("Referer") == "" {
+				req.Header.Del("Referer")
+			} else {
+				req.Header.Set("Referer", r.headers.Get("Referer"))
+			}
+			return nil
+		}
+	}
 
 	routingTransport.transport = transport
 	client.Transport = routingTransport
 
-	req, err := http.NewRequest("GET", requestURL, nil)
+	ctx := context.Background()
+	if r.resourceContext != nil {
+		ctx = r.resourceContext
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -506,12 +540,19 @@ type proxyRoute struct {
 // proxyRoutingTransport selects the proxy of each request and records it in the request context.
 type proxyRoutingTransport struct {
 	foloScope   *rsshub.Scope
+	foloPublic  bool
 	transport   *http.Transport
 	selectProxy func(*url.URL) (*url.URL, error)
 	trustProxy  bool
 }
 
 func (t *proxyRoutingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.foloPublic {
+		target, err := rsshub.HTTPURL(req.URL.String())
+		if err != nil || target.Port() != "" && t.foloScope == nil {
+			return nil, ErrFoloScope
+		}
+	}
 	if t.foloScope != nil && !rsshub.Within(req.URL, t.foloScope.Base) {
 		return nil, ErrFoloScope
 	}

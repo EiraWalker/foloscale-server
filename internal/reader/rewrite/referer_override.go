@@ -35,6 +35,8 @@ func GetRefererForURL(u string) string {
 	}
 
 	switch {
+	case strings.HasSuffix(parsedUrl.Hostname(), ".hdslb.com") || strings.HasSuffix(parsedUrl.Hostname(), ".biliimg.com"):
+		return "https://www.bilibili.com/"
 	case strings.HasSuffix(parsedUrl.Hostname(), ".cdninstagram.com"):
 		return "https://www.instagram.com"
 	case strings.HasSuffix(parsedUrl.Hostname(), ".moyu.im"):

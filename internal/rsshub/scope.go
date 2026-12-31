@@ -29,7 +29,7 @@ func HTTPURL(value string) (*url.URL, error) {
 		return nil, errors.New("invalid HTTP URL")
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if port := u.Port(); port != "" && !(u.Scheme == "https" && port == "443") && !(u.Scheme == "http" && port == "80") {
+	if port := u.Port(); port != "" && (u.Scheme != "https" || port != "443") && (u.Scheme != "http" || port != "80") {
 		host = net.JoinHostPort(host, port)
 	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
@@ -115,7 +115,22 @@ func Logical(value string) (string, error) {
 			return "", errors.New("invalid RSSHub path")
 		}
 	}
-	return Prefix + raw, nil
+	_, query, hasQuery := strings.Cut(raw, "?")
+	if hasQuery {
+		values, err := url.ParseQuery(query)
+		if err != nil {
+			return "", errors.New("invalid RSSHub query")
+		}
+		for name := range values {
+			if strings.EqualFold(name, "key") || strings.EqualFold(name, "code") {
+				delete(values, name)
+			}
+		}
+		if canonical := values.Encode(); canonical != "" {
+			return Prefix + path + "?" + canonical, nil
+		}
+	}
+	return Prefix + path, nil
 }
 func Resolve(logical string, base *url.URL) (*url.URL, error) {
 	parsed, err := Logical(logical)

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 package database
 
@@ -58,6 +59,17 @@ func migrateFolo(db *sql.DB) error {
   `); err != nil {
 			return err
 		}
+	}
+	if err = tx.QueryRow("SELECT EXISTS (SELECT 1 FROM folo_schema_migrations WHERE version=2)").Scan(&applied); err != nil {
+		return err
+	}
+	if !applied {
+		if err = migrateFoloSync(tx); err != nil {
+			return err
+		}
+	}
+	if err := migrateFoloInstances(tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

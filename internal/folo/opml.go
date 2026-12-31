@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"net/http"
+	"net/url"
 	"strings"
+
+	"miniflux.app/v2/internal/rsshub"
+	"miniflux.app/v2/internal/storage"
 )
 
 type outline struct {
@@ -13,6 +17,10 @@ type outline struct {
 	Title    string    `xml:"title,attr,omitempty"`
 	URL      string    `xml:"xmlUrl,attr,omitempty"`
 	Type     string    `xml:"type,attr,omitempty"`
+	View     *int      `xml:"foloView,attr,omitempty"`
+	Category *string   `xml:"foloCategory,attr,omitempty"`
+	Private  *bool     `xml:"foloPrivate,attr,omitempty"`
+	Hidden   *bool     `xml:"foloHidden,attr,omitempty"`
 	Children []outline `xml:"outline"`
 }
 type opmlDocument struct {
@@ -27,6 +35,30 @@ type opmlItem struct {
 	Category *string `json:"category"`
 	View     int     `json:"view"`
 	UserID   string  `json:"userId"`
+	Private  *bool   `json:"isPrivate,omitempty"`
+	Hidden   *bool   `json:"hideFromTimeline,omitempty"`
+}
+
+func opmlURL(value string) string {
+	value = strings.TrimSpace(value)
+	if isLogical(value) {
+		logical, _ := rsshub.Logical(value)
+		return logical
+	}
+	u, err := url.Parse(value)
+	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	u.User = nil
+	query := u.Query()
+	for key := range query {
+		switch strings.ToLower(key) {
+		case "key", "token", "code", "access_token", "api_key", "apikey", "password", "auth":
+			delete(query, key)
+		}
+	}
+	u.RawQuery = query.Encode()
+	return u.String()
 }
 
 func readOPML(reader *xml.Decoder, user string) ([]opmlItem, error) {
@@ -50,9 +82,21 @@ func readOPML(reader *xml.Decoder, user string) ([]opmlItem, error) {
 			} else if item.Text != "" {
 				title = &item.Text
 			}
-			url := strings.TrimSpace(item.URL)
+			url := opmlURL(item.URL)
 			if url != "" && !seen[url] {
-				flat = append(flat, opmlItem{URL: url, Title: title, Category: group, UserID: user})
+				category := group
+				if item.Category != nil {
+					category = item.Category
+				}
+				view := 0
+				if item.View != nil {
+					view = *item.View
+				}
+				if view < 0 || view > 5 {
+					return bad(422, "Invalid Folo view in OPML")
+				}
+				flat = append(flat, opmlItem{URL: url, Title: title, Category: category, View: view, UserID: user,
+					Private: item.Private, Hidden: item.Hidden})
 				seen[url] = true
 			}
 			next := group
@@ -114,7 +158,7 @@ func (s *server) registerOPML() {
 			if selected != nil && !selected[item.URL] {
 				continue
 			}
-			feed, _, created, err := s.subscribe(r.Context(), uid(r), feedChange{URL: item.URL, Title: item.Title, Category: item.Category})
+			feed, _, created, err := s.subscribe(r.Context(), uid(r), feedChange{URL: item.URL, Title: item.Title, Category: item.Category, View: &item.View, IsPrivate: item.Private, HideFromTimeline: item.Hidden})
 			if err != nil {
 				failed = append(failed, obj{"url": item.URL, "title": item.Title})
 				continue
@@ -126,7 +170,11 @@ func (s *server) registerOPML() {
 				conflicts = append(conflicts, result)
 			}
 		}
-		return data(w, obj{"successfulItems": added, "conflictItems": conflicts, "parsedErrorItems": failed})
+		head, err := s.store.FoloSyncHead(r.Context(), uid(r))
+		if err != nil {
+			return err
+		}
+		return wire(w, obj{"code": 0, "lastSyncId": head, "data": obj{"successfulItems": added, "conflictItems": conflicts, "parsedErrorItems": failed}})
 	})
 	s.add("GET /subscriptions/export", true, func(w http.ResponseWriter, r *http.Request) error {
 		feeds, err := s.store.Feeds(uid(r))
@@ -142,10 +190,20 @@ func (s *server) registerOPML() {
 		names := []string{"Articles", "Social", "Pictures", "Videos", "Audios", "Notifications"}
 		for _, feed := range feeds {
 			meta := maps[feed.ID]
-			item := outline{Text: feed.Title, Title: feed.Title, Type: "rss", URL: feed.FeedURL}
+			item := outline{Text: feed.Title, Title: feed.Title, Type: "rss", URL: opmlURL(feed.FeedURL)}
 			if meta.Logical != nil {
-				item.URL = *meta.Logical
+				item.URL = opmlURL(*meta.Logical)
 			}
+			if item.URL == "" {
+				continue
+			}
+			view, private, hidden := meta.View, meta.FeedID == 0 || meta.Private, feed.HideGlobally
+			item.View, item.Private, item.Hidden = &view, &private, &hidden
+			category := ""
+			if feed.Category != nil && feed.Category.Title != storage.FoloUncategorized {
+				category = feed.Category.Title
+			}
+			item.Category = &category
 			if meta.Label != nil {
 				item.Title, item.Text = *meta.Label, *meta.Label
 			}

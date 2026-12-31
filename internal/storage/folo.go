@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -49,6 +48,15 @@ func (s *Storage) FoloSession(ctx context.Context, hash []byte) (*FoloSession, e
 	}
 	return &out, err
 }
+func (s *Storage) ExtendFoloSession(ctx context.Context, id int64, expires time.Time) (time.Time, error) {
+	var updated time.Time
+	err := s.db.QueryRowContext(ctx, `UPDATE folo_sessions SET expires_at=GREATEST(expires_at,$2)
+ WHERE id=$1 AND expires_at>CURRENT_TIMESTAMP RETURNING expires_at`, id, expires).Scan(&updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return updated, err
+}
 func (s *Storage) DeleteFoloSession(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM folo_sessions WHERE id=$1", id)
 	return err
@@ -65,6 +73,10 @@ func (s *Storage) FoloHubs(ctx context.Context, user int64) ([]FoloHub, error) {
 		if err = rows.Scan(&item.ID, &item.UserID, &item.Base, &item.Key, &item.Created); err != nil {
 			return nil, err
 		}
+		item.Key, err = restoreHubCredential(item.UserID, item.Base, item.Key)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -76,6 +88,10 @@ func (s *Storage) FoloHub(ctx context.Context, user, id int64) (*FoloHub, error)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	item.Key, err = restoreHubCredential(item.UserID, item.Base, item.Key)
 	return &item, err
 }
 func (s *Storage) FoloSelectedHub(ctx context.Context, user int64) (*FoloHub, error) {
@@ -90,7 +106,11 @@ func (s *Storage) FoloSelectedHub(ctx context.Context, user int64) (*FoloHub, er
 	return s.FoloHub(ctx, user, id)
 }
 func (s *Storage) CreateFoloHub(ctx context.Context, user int64, base, key string) error {
-	_, err := s.db.ExecContext(ctx, "INSERT INTO folo_rsshub_instances(user_id,base_url,access_key) VALUES($1,$2,$3)", user, base, key)
+	ciphertext, err := protectHubCredential(user, base, key)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, "INSERT INTO folo_rsshub_instances(user_id,base_url,access_key) VALUES($1,$2,$3)", user, base, ciphertext)
 	return err
 }
 func (s *Storage) DeleteFoloHub(ctx context.Context, user, id int64) error {
@@ -148,8 +168,12 @@ func (s *Storage) RemapFoloFeeds(ctx context.Context, user int64, selected *int6
 	}
 	defer tx.Rollback()
 	if updated != nil {
+		ciphertext, err := protectHubCredential(user, updated.Base, updated.Key)
+		if err != nil {
+			return err
+		}
 		if _, err = tx.ExecContext(ctx, "UPDATE folo_rsshub_instances SET base_url=$1,access_key=$2 WHERE user_id=$3 AND id=$4",
-			updated.Base, updated.Key, user, updated.ID); err != nil {
+			updated.Base, ciphertext, user, updated.ID); err != nil {
 			return err
 		}
 	}
@@ -172,7 +196,7 @@ func (s *Storage) RemapFoloFeeds(ctx context.Context, user int64, selected *int6
 			return err
 		}
 		if rows, err := outcome.RowsAffected(); err != nil || rows != 1 {
-			return fmt.Errorf("feed changed during RSSHub remap")
+			return errors.New("feed changed during RSSHub remap")
 		}
 		if _, err = tx.ExecContext(ctx, "UPDATE folo_subscriptions SET instance_id=$1 WHERE user_id=$2 AND feed_id=$3",
 			mapping.HubID, user, mapping.FeedID); err != nil {

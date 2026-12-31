@@ -32,6 +32,9 @@ func (e *MediaItemElement) AllMediaThumbnails() []Thumbnail {
 	for _, mediaGroup := range e.MediaGroups {
 		items = append(items, mediaGroup.MediaThumbnails...)
 	}
+	for _, mediaContent := range e.AllMediaContents() {
+		items = append(items, mediaContent.Thumbnails...)
+	}
 	return items
 }
 
@@ -82,10 +85,11 @@ type Group struct {
 
 // Content represents a XML element "media:content".
 type Content struct {
-	URL      string `xml:"url,attr"`
-	Type     string `xml:"type,attr"`
-	FileSize string `xml:"fileSize,attr"`
-	Medium   string `xml:"medium,attr"`
+	URL        string      `xml:"url,attr"`
+	Type       string      `xml:"type,attr"`
+	FileSize   string      `xml:"fileSize,attr"`
+	Medium     string      `xml:"medium,attr"`
+	Thumbnails []Thumbnail `xml:"http://search.yahoo.com/mrss/ thumbnail"`
 }
 
 // MimeType returns the attachment mime type.

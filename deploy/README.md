@@ -57,3 +57,15 @@ docker compose up -d --wait
 ```
 
 恢复前先停止应用，在单独的新数据库或新 Compose 项目用 `pg_restore` 验证备份，再切换生产流量。随备份安全保存 `.env`。日常升级和重启保留 PostgreSQL 持久卷。
+
+### FoloScale P0/P1 升级
+
+服务端启动时以 `RUN_MIGRATIONS=1` 应用兼容层迁移。迁移增加同步日志和设置表，并将 RSSHub 逻辑地址的唯一性限定在所属实例。原有账号、订阅、条目及收藏的主键保持原值。部署多副本时，请先运行一个迁移实例，再更新其余副本。
+
+RSSHub 目录默认来自所选实例的 `/api/namespace`，每 15 分钟刷新。旧实例可以由管理员挂载 RSSHub 生成的完整 namespace JSON 并设置 `FOLO_RSSHUB_ROUTES_FILE`。Radar 只使用声明式元数据。若路线需要站点未提供的参数，请在目录中填写。网站没有原生 feed 或相应 RSSHub 路线时，Discover 会显示错误。
+
+更改默认 RSSHub 只影响后续订阅。修改单个 RSSHub 实例的地址会更新绑定到该实例的请求地址。更换地址时需要重新输入对应密钥。服务端不返回已保存的密钥。若配置持久化的 `FOLO_RSSHUB_ENCRYPTION_KEY`（标准 Base64 编码的 32 字节），通过客户端新建或重新保存的实例密钥将在 PostgreSQL 内加密。已有密钥可逐个保存以完成转换。重启和多副本须继续使用同一密钥。OPML 保存分类、视图、隐私和时间线隐藏属性。导入时，RSSHub 地址由当前选定的实例解析。
+
+FoloScale Web 和 Electron 接受 Miniflux 用户名及密码，也可将 Miniflux API key 一次性交换成 FoloScale 会话。Miniflux API key 和 RSSHub access key 分别在对应的服务上使用。七天内使用会话的客户端可续期，退出将撤销会话。
+
+测试和构建先将服务端候选提交推到开发分支，再让客户端工作流用该提交构建夹具并运行 Web 与 Windows 验收。只有客户端提交通过验证后才更新 `deploy/client.lock`。服务端 `main` 发布流程随后会用该锁定源码打包 Web 并构建 OCI 镜像。

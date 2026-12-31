@@ -2,12 +2,15 @@
 package folo
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"miniflux.app/v2/internal/config"
@@ -15,6 +18,8 @@ import (
 	"miniflux.app/v2/internal/model"
 	"miniflux.app/v2/internal/reader/fetcher"
 	feedhandler "miniflux.app/v2/internal/reader/handler"
+	"miniflux.app/v2/internal/reader/parser"
+	"miniflux.app/v2/internal/reader/sanitizer"
 	"miniflux.app/v2/internal/reader/subscription"
 	"miniflux.app/v2/internal/rsshub"
 	"miniflux.app/v2/internal/storage"
@@ -28,7 +33,7 @@ type target struct {
 	scope    *rsshub.Scope
 }
 type feedChange struct {
-	URL, FeedID                 string
+	URL, FeedID, InstanceID     string
 	FeedIDs, FeedIDList         []string
 	UserID                      string
 	ListID                      string
@@ -37,8 +42,29 @@ type feedChange struct {
 	IsPrivate, HideFromTimeline *bool
 }
 
+func (change *feedChange) UnmarshalJSON(body []byte) error {
+	type fields feedChange
+	var request struct {
+		*fields
+		Category json.RawMessage
+	}
+	request.fields = (*fields)(change)
+	if err := json.Unmarshal(body, &request); err != nil {
+		return err
+	}
+	if request.Category != nil {
+		var category string
+		if err := json.Unmarshal(request.Category, &category); err != nil {
+			return err
+		}
+		category = strings.TrimSpace(category)
+		change.Category = &category
+	}
+	return nil
+}
+
 func (change feedChange) validate() error {
-	if change.View != nil && (*change.View < -1 || *change.View > 5) || len(optional(change.Category)) > 200 ||
+	if change.View != nil && (*change.View < 0 || *change.View > 5) || len(optional(change.Category)) > 200 ||
 		len(optional(change.Title)) > 500 || len(change.FeedIDList) > 1000 || len(change.FeedIDs) > 1000 || change.ListID != "" {
 		return bad(422, "Invalid feed request")
 	}
@@ -76,18 +102,21 @@ func resolveHub(logical string, h *storage.FoloHub) (target, error) {
 	}
 	return out, nil
 }
-func (s *server) target(ctx context.Context, user int64, input string) (target, error) {
+func (s *server) target(ctx context.Context, user int64, input string, instance string) (target, error) {
 	input = strings.TrimSpace(input)
 	if strings.HasPrefix(strings.ToLower(input), rsshub.Prefix) {
 		logical, err := rsshub.Logical(input)
 		if err != nil {
 			return target{}, bad(422, err.Error())
 		}
-		chosen, err := s.selected(ctx, user)
+		chosen, err := s.chooseHub(ctx, user, instance)
 		if err != nil {
 			return target{}, err
 		}
 		return resolveHub(logical, chosen)
+	}
+	if instance != "" {
+		return target{}, bad(422, "An RSSHub URL is required to select an instance")
 	}
 	u, err := rsshub.HTTPURL(input)
 	if err != nil {
@@ -131,19 +160,24 @@ func (s *server) target(ctx context.Context, user int64, input string) (target, 
 
 func feedModel(f *model.Feed, meta storage.FoloSubscription) obj {
 	address := f.FeedURL
+	var instance any
 	if meta.Logical != nil {
-		address = *meta.Logical
+		address, _ = rsshub.Logical(*meta.Logical)
+		instance = "server"
+		if meta.InstanceID != nil {
+			instance = idOf(hubKind, *meta.InstanceID)
+		}
 	}
 	var errored any
 	if f.ParsingErrorCount > 0 {
 		errored = iso(f.CheckedAt)
 	}
 	return obj{"id": idOf(feedKind, f.ID), "type": "feed", "url": address, "title": f.Title, "description": nullString(f.Description),
-		"siteUrl": nullString(f.SiteURL), "image": nil, "ownerUserId": nil, "owner": nil, "errorAt": errored, "errorMessage": nullString(f.ParsingErrorMsg)}
+		"siteUrl": nullString(f.SiteURL), "rsshubInstanceId": instance, "image": feedIconURL(f), "ownerUserId": nil, "owner": nil, "errorAt": errored, "errorMessage": nullString(f.ParsingErrorMsg)}
 }
 func subscriptionModel(f *model.Feed, meta storage.FoloSubscription) obj {
 	var category any
-	if f.Category != nil {
+	if f.Category != nil && f.Category.Title != storage.FoloUncategorized {
 		category = f.Category.Title
 	}
 	stamp := meta.Created
@@ -153,7 +187,7 @@ func subscriptionModel(f *model.Feed, meta storage.FoloSubscription) obj {
 	return obj{"feedId": idOf(feedKind, f.ID), "userId": idOf(userKind, f.UserID), "title": meta.Label, "category": category,
 		"view": meta.View, "isPrivate": meta.FeedID == 0 || meta.Private, "hideFromTimeline": f.HideGlobally, "createdAt": iso(stamp), "feeds": feedModel(f, meta)}
 }
-func (s *server) lookup(ctx context.Context, user int64, id, address string) (*model.Feed, storage.FoloSubscription, error) {
+func (s *server) lookup(ctx context.Context, user int64, id, address string, instance ...string) (*model.Feed, storage.FoloSubscription, error) {
 	var empty storage.FoloSubscription
 	maps, err := s.store.FoloSubscriptions(ctx, user)
 	if err != nil {
@@ -170,21 +204,23 @@ func (s *server) lookup(ctx context.Context, user int64, id, address string) (*m
 	if address == "" {
 		return nil, empty, bad(422, "Feed ID or URL is required")
 	}
-	if strings.HasPrefix(strings.ToLower(address), rsshub.Prefix) {
-		logical, err := rsshub.Logical(address)
-		if err != nil {
-			return nil, empty, bad(422, err.Error())
-		}
-		for _, meta := range maps {
-			if meta.Logical != nil && *meta.Logical == logical {
-				f, err := s.store.FeedByID(user, meta.FeedID)
-				return f, meta, err
+	selected := ""
+	if len(instance) > 0 {
+		selected = instance[0]
+	}
+	t, err := s.target(ctx, user, address, selected)
+	if err != nil {
+		if isLogical(address) && selected == "" {
+			logical, logicalErr := rsshub.Logical(address)
+			if logicalErr == nil {
+				for _, meta := range maps {
+					if meta.Logical != nil && *meta.Logical == logical {
+						f, err := s.store.FeedByID(user, meta.FeedID)
+						return f, meta, err
+					}
+				}
 			}
 		}
-		return nil, empty, nil
-	}
-	t, err := s.target(ctx, user, address)
-	if err != nil {
 		return nil, empty, err
 	}
 	rows, err := s.store.Feeds(user)
@@ -193,17 +229,17 @@ func (s *server) lookup(ctx context.Context, user int64, id, address string) (*m
 	}
 	for _, f := range rows {
 		meta := maps[f.ID]
-		if f.FeedURL == t.u.String() || t.logical != nil && meta.Logical != nil && *t.logical == *meta.Logical {
+		if f.FeedURL == t.u.String() {
 			return f, meta, nil
 		}
 	}
 	return nil, empty, nil
 }
 func (s *server) category(user int64, name *string) (*model.Category, error) {
-	if name == nil || strings.TrimSpace(*name) == "" {
-		return s.store.FirstCategory(user)
+	clean := strings.TrimSpace(optional(name))
+	if clean == "" {
+		clean = storage.FoloUncategorized
 	}
-	clean := strings.TrimSpace(*name)
 	group, err := s.store.CategoryByTitle(user, clean)
 	if err != nil || group != nil {
 		return group, err
@@ -219,6 +255,12 @@ func feedFailure(err *locale.LocalizedErrorWrapper) error {
 	if errors.As(original, &network) && network.Timeout() {
 		return bad(504, "Feed request timed out")
 	}
+	if errors.Is(original, feedhandler.ErrFeedNotFound) {
+		return bad(404, "Feed not found")
+	}
+	if errors.Is(original, feedhandler.ErrDuplicatedFeed) {
+		return bad(409, "Already subscribed to this feed")
+	}
 	if errors.Is(original, fetcher.ErrPrivateNetworkHost) || errors.Is(original, fetcher.ErrFoloScope) {
 		return bad(422, "Feed destination is not allowed")
 	}
@@ -231,7 +273,11 @@ func (s *server) subscribe(ctx context.Context, user int64, input feedChange) (*
 	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	existing, known, err := s.lookup(ctx, user, "", input.URL)
+	target, err := s.target(ctx, user, input.URL, input.InstanceID)
+	if err != nil {
+		return nil, meta, false, err
+	}
+	existing, known, err := s.lookup(ctx, user, "", target.u.String())
 	if err != nil {
 		return nil, meta, false, err
 	}
@@ -244,10 +290,6 @@ func (s *server) subscribe(ctx context.Context, user int64, input feedChange) (*
 	}
 	if len(rows) >= s.quota {
 		return nil, meta, false, bad(409, "Local subscription quota reached")
-	}
-	target, err := s.target(ctx, user, input.URL)
-	if err != nil {
-		return nil, meta, false, err
 	}
 	category, err := s.category(user, input.Category)
 	if err != nil {
@@ -282,9 +324,17 @@ func (s *server) subscribe(ctx context.Context, user int64, input feedChange) (*
 	return f, meta, true, nil
 }
 func (s *server) discovery(ctx context.Context, user int64, address string) ([]obj, error) {
-	t, err := s.target(ctx, user, address)
+	t, err := s.target(ctx, user, address, "")
 	if err != nil {
 		return nil, err
+	}
+	if t.logical == nil {
+		if routes, catalogErr := s.routeCatalog(ctx, user, ""); catalogErr == nil {
+			address, _ := url.Parse(address)
+			if matches := homepageRoutes(routes, address); len(matches) > 0 {
+				return matches, nil
+			}
+		}
 	}
 	finder := subscription.NewSubscriptionFinder(fetcher.NewRequestBuilder().WithTimeout(config.Opts.HTTPClientTimeout()).
 		WithFoloScope(t.scope).WithUserAgent("", config.Opts.HTTPClientUserAgent()))
@@ -340,15 +390,18 @@ func (s *server) registerFeeds() {
 		if change.URL == "" {
 			return bad(422, "Feed URL required")
 		}
-		f, meta, _, err := s.subscribe(r.Context(), uid(r), change)
+		f, meta, created, err := s.subscribe(r.Context(), uid(r), change)
 		if err != nil {
 			return err
+		}
+		if !created {
+			return bad(409, "Already subscribed to this feed")
 		}
 		counts, err := s.store.FetchCounters(uid(r))
 		if err != nil {
 			return err
 		}
-		return wire(w, obj{"code": 0, "feed": feedModel(f, meta), "list": nil, "unread": map[string]int{idOf(feedKind, f.ID): counts.UnreadCounters[f.ID]}})
+		return s.syncAck(w, r, obj{"feed": feedModel(f, meta), "list": nil, "unread": map[string]int{idOf(feedKind, f.ID): counts.UnreadCounters[f.ID]}})
 	})
 	for _, pattern := range []string{"PATCH /subscriptions", "PATCH /subscriptions/batch"} {
 		s.add(pattern, true, func(w http.ResponseWriter, r *http.Request) error {
@@ -366,12 +419,17 @@ func (s *server) registerFeeds() {
 			if len(ids) == 0 {
 				return bad(422, "Feed ID required")
 			}
-			for _, id := range ids {
-				if err := s.updateFeed(r.Context(), uid(r), id, change); err != nil {
-					return err
-				}
+			nativeIDs, err := feedIDs(ids)
+			if err != nil {
+				return err
 			}
-			return success(w)
+			if err := s.store.UpdateFoloFeeds(r.Context(), uid(r), nativeIDs, storage.FoloFeedProperties{
+				Category: change.Category, Title: change.Title, View: change.View,
+				Hidden: change.HideFromTimeline, Private: change.IsPrivate,
+			}); err != nil {
+				return managementError(err)
+			}
+			return s.syncAck(w, r, obj{})
 		})
 	}
 	s.add("DELETE /subscriptions", true, func(w http.ResponseWriter, r *http.Request) error {
@@ -394,16 +452,16 @@ func (s *server) registerFeeds() {
 				ids = []string{idOf(feedKind, f.ID)}
 			}
 		}
-		for _, id := range ids {
-			n, err := readID(feedKind, id)
+		if len(ids) != 0 {
+			nativeIDs, err := feedIDs(ids)
 			if err != nil {
 				return err
 			}
-			if err = s.store.RemoveFeed(uid(r), n); err != nil {
+			if err := s.store.DeleteFoloFeeds(r.Context(), uid(r), nativeIDs, false); err != nil {
 				return err
 			}
 		}
-		return success(w)
+		return s.syncAck(w, r, obj{})
 	})
 	s.add("GET /feeds", true, func(w http.ResponseWriter, r *http.Request) error {
 		q := r.URL.Query()
@@ -411,59 +469,60 @@ func (s *server) registerFeeds() {
 		if err != nil {
 			return err
 		}
-		f, meta, err := s.lookup(r.Context(), uid(r), q.Get("id"), q.Get("url"))
+		f, meta, err := s.lookup(r.Context(), uid(r), q.Get("id"), q.Get("url"), q.Get("instanceId"))
 		if err != nil {
 			return err
 		}
 		if f == nil && q.Get("url") != "" {
-			matches, err := s.discovery(r.Context(), uid(r), q.Get("url"))
-			if err != nil {
-				return err
-			}
-			if len(matches) == 0 {
-				return bad(404, "Feed not found")
-			}
-			return data(w, obj{"feed": matches[0], "entries": []obj{}, "readCount": 0, "subscriptionCount": 0})
+			return s.preview(w, r, q.Get("url"), q.Get("instanceId"), limit)
 		}
 		if f == nil {
 			return bad(404, "Feed not found")
 		}
-		entries, err := s.store.NewEntryQueryBuilder(uid(r)).WithFeedID(f.ID).WithoutContent().
+		entries, err := s.store.NewEntryQueryBuilder(uid(r)).WithFeedID(f.ID).WithEnclosures().
 			WithSorting("published_at", "desc").WithLimit(limit).GetEntries()
 		if err != nil {
 			return err
 		}
 		preview := []obj{}
 		for _, entry := range entries {
-			preview = append(preview, entryModel(entry, false))
+			preview = append(preview, entryModel(entry, false, mediaOrigin(r)))
 		}
 		return data(w, obj{"feed": feedModel(f, meta), "entries": preview, "subscription": subscriptionModel(f, meta), "readCount": f.ReadCount, "subscriptionCount": 1})
 	})
-	s.add("GET /feeds/refresh", true, func(w http.ResponseWriter, r *http.Request) error {
-		id, err := readID(feedKind, r.URL.Query().Get("id"))
-		if err != nil {
-			return err
-		}
-		f, err := s.store.FeedByID(uid(r), id)
-		if err != nil {
-			return err
-		}
-		if f == nil {
-			return bad(404, "Feed not found")
-		}
-		if err := feedFailure(feedhandler.RefreshFeed(s.store, uid(r), id, false)); err != nil {
-			return err
-		}
-		return success(w)
-	})
 	s.add("GET /categories", true, func(w http.ResponseWriter, r *http.Request) error {
-		categories, err := s.store.Categories(uid(r))
+		view, err := integer(r, "view", -1, -1, 5)
 		if err != nil {
 			return err
 		}
 		names := []string{}
-		for _, category := range categories {
-			names = append(names, category.Title)
+		if view < 0 {
+			categories, err := s.store.Categories(uid(r))
+			if err != nil {
+				return err
+			}
+			for _, category := range categories {
+				if category.Title != storage.FoloUncategorized {
+					names = append(names, category.Title)
+				}
+			}
+		} else {
+			feeds, err := s.store.Feeds(uid(r))
+			if err != nil {
+				return err
+			}
+			metadata, err := s.store.FoloSubscriptions(r.Context(), uid(r))
+			if err != nil {
+				return err
+			}
+			seen := map[string]bool{}
+			for _, feed := range feeds {
+				if feed.Category != nil && metadata[feed.ID].View == view && feed.Category.Title != storage.FoloUncategorized && !seen[feed.Category.Title] {
+					names = append(names, feed.Category.Title)
+					seen[feed.Category.Title] = true
+				}
+			}
+			slices.Sort(names)
 		}
 		return data(w, names)
 	})
@@ -502,46 +561,44 @@ func (s *server) registerFeeds() {
 		return data(w, out)
 	})
 }
-func (s *server) updateFeed(ctx context.Context, user int64, id string, req feedChange) error {
-	f, meta, err := s.lookup(ctx, user, id, "")
+func (s *server) preview(w http.ResponseWriter, r *http.Request, address, instance string, limit int) error {
+	ctx, user := r.Context(), uid(r)
+	t, err := s.target(ctx, user, address, instance)
 	if err != nil {
 		return err
 	}
-	if f == nil {
-		return bad(404, "Feed not found")
+	response := fetcher.NewResponseHandler(fetcher.NewRequestBuilder().WithFoloScope(t.scope).
+		WithTimeout(config.Opts.HTTPClientTimeout()).WithUserAgent("", config.Opts.HTTPClientUserAgent()).
+		ExecuteRequest(t.u.String()))
+	defer response.Close()
+	if failure := response.LocalizedError(); failure != nil {
+		return feedFailure(failure)
 	}
-	if meta.FeedID == 0 {
-		meta = storage.FoloSubscription{FeedID: f.ID, UserID: user, Private: true}
+	body, failure := response.ReadBody(config.Opts.HTTPClientMaxBodySize())
+	if failure != nil {
+		return feedFailure(failure)
 	}
-	if req.Title != nil {
-		meta.Label = req.Title
-	}
-	if req.View != nil {
-		meta.View = *req.View
-	}
-	if req.IsPrivate != nil {
-		meta.Private = *req.IsPrivate
-	}
-	nativeChanged := false
-	if req.Category != nil {
-		category, err := s.category(user, req.Category)
-		if err != nil {
-			return err
+	f, err := parser.ParseFeed(response.EffectiveURL(), bytes.NewReader(body))
+	if err != nil {
+		if t.logical != nil {
+			return bad(422, "The RSSHub route did not return a feed. Check its parameters and instance configuration.")
 		}
-		if category == nil {
-			return bad(422, "Category unavailable")
+		return bad(422, "This address is not a feed. Use Discover to find a feed on the website.")
+	}
+	f.FeedURL = t.u.String()
+	meta := storage.FoloSubscription{Logical: t.logical, InstanceID: t.instance}
+	feed := feedModel(f, meta)
+	feed["id"] = ""
+	entries := []obj{}
+	for i, e := range f.Entries {
+		if i >= limit {
+			break
 		}
-		f.Category = category
-		nativeChanged = true
+		e.Feed = f
+		e.Content = sanitizer.SanitizeHTML(e.URL, e.Content, &sanitizer.SanitizerOptions{})
+		item := entryModel(e, true, mediaOrigin(r))
+		item["id"] = idOf(entryKind, wireStep-1-int64(i))
+		entries = append(entries, item)
 	}
-	if req.HideFromTimeline != nil {
-		f.HideGlobally = *req.HideFromTimeline
-		nativeChanged = true
-	}
-	if nativeChanged {
-		if err := s.store.UpdateFeed(f); err != nil {
-			return err
-		}
-	}
-	return s.store.PutFoloSubscription(ctx, meta)
+	return data(w, obj{"feed": feed, "entries": entries, "readCount": 0, "subscriptionCount": 0})
 }
