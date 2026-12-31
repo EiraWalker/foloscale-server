@@ -5,6 +5,8 @@ package folo
 import (
 	"encoding/xml"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -12,6 +14,34 @@ import (
 	"miniflux.app/v2/internal/locale"
 	"miniflux.app/v2/internal/rsshub"
 )
+
+func TestLegacyFeedWritesCheckBrowserOrigin(t *testing.T) {
+	t.Setenv("FOLO_SECURE_COOKIE", "0")
+	t.Setenv("FOLO_WEB_ORIGINS", "http://trusted.example")
+	handler := New(nil)
+	for _, test := range []struct {
+		name, path, site, origin string
+		status                   int
+	}{
+		{"trailing slash", "/feeds/reset/", "cross-site", "", http.StatusForbidden},
+		{"sibling origin", "/feeds/refresh", "same-site", "", http.StatusForbidden},
+		{"unknown origin", "/feeds/reset", "", "http://untrusted.example", http.StatusForbidden},
+		{"trusted origin reaches authentication", "/feeds/refresh", "cross-site", "http://trusted.example", http.StatusUnauthorized},
+		{"same origin reaches authentication", "/feeds/reset", "same-origin", "", http.StatusUnauthorized},
+		{"command line reaches authentication", "/feeds/reset", "", "", http.StatusUnauthorized},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "http://feeds.example"+test.path, nil)
+			request.Header.Set("Sec-Fetch-Site", test.site)
+			request.Header.Set("Origin", test.origin)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.status {
+				t.Fatalf("expected HTTP %d, got %d", test.status, response.Code)
+			}
+		})
+	}
+}
 
 const fixtureCatalog = `{
   "bilibili":{"name":"Bilibili","url":"https://www.bilibili.com","routes":{

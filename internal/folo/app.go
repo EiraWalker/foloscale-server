@@ -191,6 +191,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	if r.URL.Path != "/" {
+		r.URL.Path = strings.TrimRight(r.URL.Path, "/")
+	}
 	origin := r.Header.Get("Origin")
 	scheme := "http"
 	if r.TLS != nil || s.secure {
@@ -219,12 +222,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, bad(403, "Origin is not allowed"))
 		return
 	}
-	if (r.URL.Path == "/feeds/refresh" || r.URL.Path == "/feeds/reset") && r.Header.Get("Sec-Fetch-Site") == "cross-site" && !known {
-		writeProblem(w, bad(403, "Origin is not allowed"))
-		return
-	}
-	if r.URL.Path != "/" {
-		r.URL.Path = strings.TrimRight(r.URL.Path, "/")
+	if (r.URL.Path == "/feeds/refresh" || r.URL.Path == "/feeds/reset") && !known {
+		// These legacy GET endpoints write state. Sibling sites also require an explicit origin.
+		site := r.Header.Get("Sec-Fetch-Site")
+		if origin != "" || site == "same-site" || site == "cross-site" {
+			writeProblem(w, bad(403, "Origin is not allowed"))
+			return
+		}
 	}
 	_, pattern := s.mux.Handler(r)
 	if pattern == "" {
