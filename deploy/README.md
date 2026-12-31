@@ -68,4 +68,6 @@ RSSHub 目录默认来自所选实例的 `/api/namespace`，每 15 分钟刷新�
 
 FoloScale Web 和 Electron 接受 Miniflux 用户名及密码，也可将 Miniflux API key 一次性交换成 FoloScale 会话。Miniflux API key 和 RSSHub access key 分别在对应的服务上使用。七天内使用会话的客户端可续期，退出将撤销会话。
 
-测试和构建先将服务端候选提交推到开发分支，再让客户端工作流用该提交构建夹具并运行 Web 与 Windows 验收。只有客户端提交通过验证后才更新 `deploy/client.lock`。服务端 `main` 发布流程随后会用该锁定源码打包 Web 并构建 OCI 镜像。
+先将服务端候选提交推到开发分支，再构建对应的 Web 和 Windows 客户端。默认检查保留 Go 单元与基础集成测试、客户端类型检查和单元测试、Windows 安装与启动、以及 Docker Compose 健康和重启检查。需要排查时可手动运行客户端工作流并勾选 `full_diagnostics`。服务端可在隔离环境中向 `deploy/test-container.sh` 提供第二个参数，使用已准备好 Chromium、CLI 和测试数据库的客户端工作区运行完整 Web 诊断。
+
+分发时记录服务端源码、配套客户端源码和产物 SHA-256。服务端 `main` 发布流程使用 `deploy/client.lock` 中锁定的源码构建内置 Web 和 OCI 镜像。Windows 的本地登录、订阅和实际播放由使用者手动验收。
