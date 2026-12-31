@@ -14,11 +14,13 @@ const FoloUncategorized = "All"
 
 var ErrFoloFeedNotFound = errors.New("feed not found")
 var ErrFoloCategoryNotFound = errors.New("category not found")
+var ErrFoloRSSHubFeedRequired = errors.New("RSSHub subscription required")
 
 type FoloFeedProperties struct {
 	Category, Title       *string
 	View                  *int
 	Hidden, Private       *bool
+	HubOverride           *int64 // -1 inherits, 0 selects the server-managed instance
 	RemoveEmptyCategories bool
 }
 
@@ -77,6 +79,20 @@ func (s *Storage) UpdateFoloFeeds(ctx context.Context, user int64, ids []int64, 
 	}
 	if count != int64(len(ids)) {
 		return ErrFoloFeedNotFound
+	}
+	if props.HubOverride != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE folo_subscriptions SET
+ instance_id=CASE WHEN $3>0 THEN $3 ELSE NULL END, inherit_primary=($3<0)
+ WHERE user_id=$1 AND feed_id=ANY($2) AND logical_url IS NOT NULL`, user, pq.Array(ids), *props.HubOverride)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err != nil || count != int64(len(ids)) {
+			if err != nil {
+				return err
+			}
+			return ErrFoloRSSHubFeedRequired
+		}
 	}
 	if props.Title != nil || props.View != nil || props.Private != nil {
 		_, err = tx.ExecContext(ctx, `INSERT INTO folo_subscriptions(feed_id,user_id,label,view,is_private)

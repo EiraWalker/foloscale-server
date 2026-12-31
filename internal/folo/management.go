@@ -31,6 +31,9 @@ func feedIDs(values []string) ([]int64, error) {
 }
 
 func managementError(err error) error {
+	if errors.Is(err, storage.ErrFoloRSSHubFeedRequired) {
+		return bad(422, "An RSSHub subscription is required to change its provider")
+	}
 	if errors.Is(err, storage.ErrFoloCategoryNotFound) {
 		return bad(404, "Category not found in this view")
 	}

@@ -223,6 +223,45 @@ func (s *Storage) FeedByID(userID, feedID int64) (*model.Feed, error) {
 
 // CreateFeed creates a new feed.
 func (s *Storage) CreateFeed(feed *model.Feed) error {
+	if err := insertFeed(s.db, feed); err != nil {
+		return err
+	}
+
+	for _, entry := range feed.Entries {
+		entry.FeedID = feed.ID
+		entry.UserID = feed.UserID
+
+		tx, err := s.db.Begin()
+		if err != nil {
+			return fmt.Errorf(`store: unable to start transaction: %v`, err)
+		}
+
+		entryExists, err := s.entryExists(tx, entry)
+		if err != nil {
+			if rollbackErr := tx.Rollback(); rollbackErr != nil {
+				return fmt.Errorf(`store: unable to rollback transaction: %v (rolled back due to: %v)`, rollbackErr, err)
+			}
+			return err
+		}
+
+		if !entryExists {
+			if err := s.createEntry(tx, entry); err != nil {
+				if rollbackErr := tx.Rollback(); rollbackErr != nil {
+					return fmt.Errorf(`store: unable to rollback transaction: %v (rolled back due to: %v)`, rollbackErr, err)
+				}
+				return err
+			}
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf(`store: unable to commit transaction: %v`, err)
+		}
+	}
+
+	return nil
+}
+
+func insertFeed(db interface{ QueryRow(string, ...any) *sql.Row }, feed *model.Feed) error {
 	sql := `
 		INSERT INTO feeds (
 			feed_url,
@@ -263,7 +302,7 @@ func (s *Storage) CreateFeed(feed *model.Feed) error {
 		RETURNING
 			id
 	`
-	err := s.db.QueryRow(
+	err := db.QueryRow(
 		sql,
 		feed.FeedURL,
 		feed.SiteURL,
@@ -299,38 +338,7 @@ func (s *Storage) CreateFeed(feed *model.Feed) error {
 		feed.Language,
 	).Scan(&feed.ID)
 	if err != nil {
-		return fmt.Errorf(`store: unable to create feed %q: %v`, feed.FeedURL, err)
-	}
-
-	for _, entry := range feed.Entries {
-		entry.FeedID = feed.ID
-		entry.UserID = feed.UserID
-
-		tx, err := s.db.Begin()
-		if err != nil {
-			return fmt.Errorf(`store: unable to start transaction: %v`, err)
-		}
-
-		entryExists, err := s.entryExists(tx, entry)
-		if err != nil {
-			if rollbackErr := tx.Rollback(); rollbackErr != nil {
-				return fmt.Errorf(`store: unable to rollback transaction: %v (rolled back due to: %v)`, rollbackErr, err)
-			}
-			return err
-		}
-
-		if !entryExists {
-			if err := s.createEntry(tx, entry); err != nil {
-				if rollbackErr := tx.Rollback(); rollbackErr != nil {
-					return fmt.Errorf(`store: unable to rollback transaction: %v (rolled back due to: %v)`, rollbackErr, err)
-				}
-				return err
-			}
-		}
-
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf(`store: unable to commit transaction: %v`, err)
-		}
+		return fmt.Errorf(`store: unable to create feed %q: %w`, feed.FeedURL, err)
 	}
 
 	return nil

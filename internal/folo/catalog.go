@@ -27,11 +27,21 @@ type catalogSnapshot struct {
 
 func (s *server) chooseHub(ctx context.Context, user int64, id string) (*storage.FoloHub, error) {
 	if id == "" {
-		return s.selected(ctx, user)
+		order, err := s.store.FoloHubOrder(ctx, user)
+		if err != nil || len(order) == 0 {
+			return nil, err
+		}
+		return &order[0], nil
 	}
 	if id == "server" {
-		if base := os.Getenv("FOLO_RSSHUB_BASE_URL"); base != "" {
-			return &storage.FoloHub{Base: base, Key: os.Getenv("FOLO_RSSHUB_ACCESS_KEY")}, nil
+		order, err := s.store.FoloHubOrder(ctx, user)
+		if err != nil {
+			return nil, err
+		}
+		for _, hub := range order {
+			if hub.ID == 0 {
+				return &hub, nil
+			}
 		}
 		return nil, bad(404, "The server RSSHub instance is unavailable")
 	}
@@ -43,14 +53,16 @@ func (s *server) routeCatalog(ctx context.Context, user int64, id string) (catal
 	if err != nil {
 		return nil, err
 	}
-	file := os.Getenv("FOLO_RSSHUB_ROUTES_FILE")
-	key := "file:" + file
-	if file == "" {
-		if hub == nil {
-			return nil, bad(422, "Configure an RSSHub instance to load its route directory")
-		}
-		key = idOf(hubKind, hub.ID) + ":" + hub.Base
+	if hub == nil {
+		return nil, bad(422, "Configure an RSSHub instance to load its route directory")
 	}
+	return s.routeCatalogForHub(ctx, *hub)
+}
+
+func (s *server) routeCatalogForHub(ctx context.Context, hub storage.FoloHub) (catalog, error) {
+	file := os.Getenv("FOLO_RSSHUB_ROUTES_FILE")
+	key := hubID(hub) + ":" + hub.Base
+
 	s.catalogMu.Lock()
 	snapshot := s.catalogs[key]
 	s.catalogMu.Unlock()
@@ -61,25 +73,28 @@ func (s *server) routeCatalog(ctx context.Context, user int64, id string) (catal
 		return snapshot.routes, nil
 	}
 	var raw []byte
-	if file != "" {
+	target, targetErr := resolveHub("rsshub://api/namespace", &hub)
+	if targetErr != nil {
+		return nil, targetErr
+	}
+	response := fetcher.NewResponseHandler(fetcher.NewRequestBuilder().WithContext(ctx).WithFoloScope(target.scope).
+		WithTimeout(config.Opts.HTTPClientTimeout()).ExecuteRequest(target.u.String()))
+	defer response.Close()
+	if response.LocalizedError() == nil {
+		if body, failure := response.ReadBody(maxCatalogBytes); failure == nil {
+			raw = body
+		}
+	}
+
+	routes, err := parseCatalog(raw)
+	// An administrator may supply metadata for the server-managed instance.
+	if (err != nil || len(routes) == 0) && file != "" && hub.ID == 0 {
 		if info, statErr := os.Stat(file); statErr == nil && info.Size() <= maxCatalogBytes {
-			raw, _ = os.ReadFile(file)
-		}
-	} else {
-		target, targetErr := resolveHub("rsshub://api/namespace", hub)
-		if targetErr != nil {
-			return nil, targetErr
-		}
-		response := fetcher.NewResponseHandler(fetcher.NewRequestBuilder().WithFoloScope(target.scope).
-			WithTimeout(config.Opts.HTTPClientTimeout()).ExecuteRequest(target.u.String()))
-		defer response.Close()
-		if response.LocalizedError() == nil {
-			if body, failure := response.ReadBody(maxCatalogBytes); failure == nil {
-				raw = body
+			if content, readErr := os.ReadFile(file); readErr == nil {
+				routes, err = parseCatalog(content)
 			}
 		}
 	}
-	routes, err := parseCatalog(raw)
 	ttl := 15 * time.Minute
 	if err != nil || len(routes) == 0 {
 		routes, ttl = snapshot.routes, time.Minute

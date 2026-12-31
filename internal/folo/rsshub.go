@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os"
 	"strings"
 
 	"miniflux.app/v2/internal/config"
@@ -109,10 +108,7 @@ func parseCatalog(bytes []byte) (catalog, error) {
 	return out, nil
 }
 func wireHub(h storage.FoloHub) obj {
-	id := idOf(hubKind, h.ID)
-	if h.ID == 0 {
-		id = "server"
-	}
+	id := hubID(h)
 	return obj{"id": id, "ownerUserId": idOf(userKind, h.UserID), "price": 0, "userLimit": nil, "description": nil,
 		"errorMessage": nil, "errorAt": nil, "userCount": 1, "owner": nil, "baseUrl": h.Base, "hasAccessKey": h.Key != "", "managed": h.ID == 0}
 }
@@ -130,41 +126,13 @@ func (s *server) hub(ctx context.Context, user int64, wireID string) (*storage.F
 	}
 	return hub, nil
 }
-func (s *server) remap(ctx context.Context, user int64, selected *storage.FoloHub, only *int64, switchActive bool) error {
-	records, err := s.store.FoloSubscriptions(ctx, user)
-	if err != nil {
-		return err
+func hubID(hub storage.FoloHub) string {
+	if hub.ID == 0 {
+		return "server"
 	}
-	var selectedID *int64
-	if selected != nil && selected.ID > 0 {
-		selectedID = &selected.ID
-	}
-	mappings := []storage.FoloRemap{}
-	for _, record := range records {
-		if record.Logical == nil || only != nil && (record.InstanceID == nil || *record.InstanceID != *only) {
-			continue
-		}
-		if selected == nil {
-			return bad(409, "Choose another RSSHub before clearing the selection")
-		}
-		target, err := resolveHub(*record.Logical, selected)
-		if err != nil {
-			return err
-		}
-		mappings = append(mappings, storage.FoloRemap{FeedID: record.FeedID, URL: target.u.String(), HubID: selectedID})
-	}
-	var changed *storage.FoloHub
-	if only != nil {
-		changed = selected
-	}
-	if err = s.store.RemapFoloFeeds(ctx, user, selectedID, switchActive, changed, mappings); err != nil {
-		if errorKind(err) == "23505" {
-			return bad(409, "Another subscription already uses this URL")
-		}
-		return err
-	}
-	return nil
+	return idOf(hubKind, hub.ID)
 }
+
 func (s *server) registerRSSHub() {
 	s.add("POST /rsshub", true, func(w http.ResponseWriter, r *http.Request) error {
 		var req struct {
@@ -204,8 +172,11 @@ func (s *server) registerRSSHub() {
 				return bad(409, "RSSHub instance already exists")
 			}
 		} else {
+			s.catalogMu.Lock()
+			delete(s.catalogs, hubID(*hub)+":"+hub.Base)
+			s.catalogMu.Unlock()
 			hub.Base, hub.Key = base.String(), key
-			err = s.remap(r.Context(), user, hub, &hub.ID, false)
+			err = s.store.UpdateFoloHub(r.Context(), user, *hub)
 		}
 		if err != nil {
 			return err
@@ -213,14 +184,12 @@ func (s *server) registerRSSHub() {
 		return success(w)
 	})
 	s.add("GET /rsshub/list", true, func(w http.ResponseWriter, r *http.Request) error {
-		hubs, err := s.store.FoloHubs(r.Context(), uid(r))
+		hubs, err := s.store.FoloHubOrder(r.Context(), uid(r))
 		if err != nil {
 			return err
 		}
 		out := []obj{}
-		if base := os.Getenv("FOLO_RSSHUB_BASE_URL"); base != "" {
-			out = append(out, wireHub(storage.FoloHub{UserID: uid(r), Base: base, Key: os.Getenv("FOLO_RSSHUB_ACCESS_KEY")}))
-		}
+
 		for _, hub := range hubs {
 			out = append(out, wireHub(hub))
 		}
@@ -254,46 +223,73 @@ func (s *server) registerRSSHub() {
 		return data(w, obj{"reachable": true})
 	})
 	s.add("POST /rsshub/use", true, func(w http.ResponseWriter, r *http.Request) error {
-		var req struct{ ID *string }
+		var req struct {
+			ID          *string
+			FallbackIDs []string
+		}
 		if err := decode(w, r, &req); err != nil {
 			return err
 		}
 		user := uid(r)
 		s.lock.Lock()
 		defer s.lock.Unlock()
-		var chosen *storage.FoloHub
-		var err error
-		if req.ID != nil {
-			chosen, err = s.chooseHub(r.Context(), user, *req.ID)
-		} else if address := os.Getenv("FOLO_RSSHUB_BASE_URL"); address != "" {
-			chosen = &storage.FoloHub{Base: address, Key: os.Getenv("FOLO_RSSHUB_ACCESS_KEY")}
-		}
+		order, err := s.store.FoloHubOrder(r.Context(), user)
 		if err != nil {
 			return err
 		}
-		var selected *int64
-		if chosen != nil && chosen.ID > 0 {
-			selected = &chosen.ID
+		available := make(map[string]int64, len(order))
+		for _, hub := range order {
+			available[hubID(hub)] = hub.ID
 		}
-		if err = s.store.RemapFoloFeeds(r.Context(), user, selected, true, nil, nil); err != nil {
+		primary := int64(0)
+		if req.ID != nil {
+			var ok bool
+			primary, ok = available[*req.ID]
+			if !ok {
+				return bad(404, "RSSHub instance not found")
+			}
+		} else if _, hasManaged := available["server"]; !hasManaged && len(order) > 0 {
+			primary = order[0].ID
+		}
+		remaining := make([]int64, 0, len(order))
+		seen := map[int64]bool{primary: true}
+		for _, id := range req.FallbackIDs {
+			value, ok := available[id]
+			if !ok || seen[value] {
+				return bad(422, "Invalid RSSHub fallback order")
+			}
+			seen[value] = true
+			remaining = append(remaining, value)
+		}
+		for _, hub := range order {
+			if !seen[hub.ID] {
+				remaining = append(remaining, hub.ID)
+			}
+		}
+		if err = s.store.SetFoloHubOrder(r.Context(), user, primary, remaining); err != nil {
 			return err
 		}
 		return success(w)
 	})
 	s.add("GET /rsshub/status", true, func(w http.ResponseWriter, r *http.Request) error {
-		hub, err := s.selected(r.Context(), uid(r))
+		order, err := s.store.FoloHubOrder(r.Context(), uid(r))
 		if err != nil {
 			return err
 		}
-		out := obj{"purchase": nil, "configured": hub != nil}
-		if hub != nil && hub.ID > 0 {
-			out["usage"] = obj{"id": idOf(hubKind, hub.ID), "rsshubId": idOf(hubKind, hub.ID), "userId": idOf(userKind, hub.UserID)}
-		} else if hub != nil {
-			out["defaultBaseUrl"] = hub.Base
-			out["usage"] = obj{"id": "server", "rsshubId": "server", "userId": idOf(userKind, uid(r))}
+		fallbacks := []string{}
+		out := obj{"purchase": nil, "configured": len(order) > 0}
+		if len(order) > 0 {
+			primary := order[0]
+			out["defaultBaseUrl"] = primary.Base
+			out["usage"] = obj{"id": hubID(primary), "rsshubId": hubID(primary), "userId": idOf(userKind, uid(r))}
+			for _, hub := range order[1:] {
+				fallbacks = append(fallbacks, hubID(hub))
+			}
 		}
+		out["fallbackIds"] = fallbacks
 		return data(w, out)
 	})
+
 	s.add("DELETE /rsshub", true, func(w http.ResponseWriter, r *http.Request) error {
 		var req struct{ ID string }
 		if err := decode(w, r, &req); err != nil {
@@ -305,9 +301,27 @@ func (s *server) registerRSSHub() {
 		if err != nil {
 			return err
 		}
+		order, err := s.store.FoloHubOrder(r.Context(), uid(r))
+		if err != nil {
+			return err
+		}
+		if len(order) > 0 && order[0].ID == hub.ID {
+			if len(order) > 1 {
+				return bad(409, "Choose a different primary RSSHub instance before deleting this one")
+			}
+			subscriptions, err := s.store.FoloSubscriptions(r.Context(), uid(r))
+			if err != nil {
+				return err
+			}
+			for _, sub := range subscriptions {
+				if sub.Logical != nil && sub.InheritPrimary {
+					return bad(409, "Configure another RSSHub instance for subscriptions that inherit the primary")
+				}
+			}
+		}
 		err = s.store.DeleteFoloHub(r.Context(), uid(r), hub.ID)
 		if errorKind(err) == "23503" {
-			return bad(409, "Remove its subscriptions before deleting this instance")
+			return bad(409, "Change the provider on subscriptions using this instance before deleting it")
 		}
 		if err != nil {
 			return err

@@ -166,6 +166,12 @@ func CreateFeedWithFoloScope(store *storage.Storage, userID int64, feedCreationR
 		return nil, locale.NewLocalizedErrorWrapper(parseErr, "error.unable_to_parse_feed", parseErr)
 	}
 
+	subscription.EtagHeader = responseHandler.ETag()
+	subscription.LastModifiedHeader = responseHandler.LastModified()
+	return storeNewFeed(store, userID, feedCreationRequest, subscription, feedURL, store.CreateFeed)
+}
+
+func storeNewFeed(store *storage.Storage, userID int64, feedCreationRequest *model.FeedCreationRequest, subscription *model.Feed, feedURL string, persist func(*model.Feed) error) (*model.Feed, *locale.LocalizedErrorWrapper) {
 	subscription.UserID = userID
 	subscription.UserAgent = feedCreationRequest.UserAgent
 	subscription.Cookie = feedCreationRequest.Cookie
@@ -187,8 +193,6 @@ func CreateFeedWithFoloScope(store *storage.Storage, userID int64, feedCreationR
 	subscription.KeepFilterEntryRules = feedCreationRequest.KeepFilterEntryRules
 	subscription.HideGlobally = feedCreationRequest.HideGlobally
 	subscription.NoMediaPlayer = feedCreationRequest.NoMediaPlayer
-	subscription.EtagHeader = responseHandler.ETag()
-	subscription.LastModifiedHeader = responseHandler.LastModified()
 	subscription.FeedURL = feedURL
 	subscription.ProxyURL = feedCreationRequest.ProxyURL
 	subscription.WithCategoryID(feedCreationRequest.CategoryID)
@@ -196,7 +200,7 @@ func CreateFeedWithFoloScope(store *storage.Storage, userID int64, feedCreationR
 
 	processor.ProcessFeedEntries(store, subscription, userID, true)
 
-	if storeErr := store.CreateFeed(subscription); storeErr != nil {
+	if storeErr := persist(subscription); storeErr != nil {
 		return nil, locale.NewLocalizedErrorWrapper(storeErr, "error.database_error", storeErr)
 	}
 
@@ -241,10 +245,21 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 	originalFeed.CheckedNow()
 	originalFeed.ScheduleNextCheck(weeklyEntryCount, time.Duration(0))
 
-	scope, scopeErr := resolveFoloRefreshScope(store, originalFeed)
-	if scopeErr != nil {
-		return locale.NewLocalizedErrorWrapper(scopeErr, "error.unable_to_fetch_feed", scopeErr)
+	var scope *rsshub.Scope
+	if os.Getenv("FOLO_ENABLED") == "1" {
+		ctx := context.Background()
+		logical, binding, err := store.FoloRSSHubBinding(ctx, userID, feedID)
+		if err != nil {
+			return getTranslatedLocalizedError(store, userID, originalFeed, locale.NewLocalizedErrorWrapper(err, "error.database_error", err))
+		}
+		if logical != "" {
+			return refreshRSSHub(ctx, store, originalFeed, logical, binding, weeklyEntryCount, forceRefresh)
+		}
+		if u, err := rsshub.HTTPURL(originalFeed.FeedURL); err == nil {
+			scope = rsshub.OrdinaryScope(u)
+		}
 	}
+
 	requestBuilder := fetcher.NewRequestBuilder().
 		WithFoloScope(scope).
 		WithUsernameAndPassword(originalFeed.Username, originalFeed.Password, originalFeed.FeedURL).
@@ -318,62 +333,13 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 			return getTranslatedLocalizedError(store, userID, originalFeed, localizedError)
 		}
 
-		// Use the RSS TTL value, or the Cache-Control or Expires HTTP headers if available.
-		// Otherwise, we use the default value from the configuration (min interval parameter).
-		feedTTLValue := updatedFeed.TTL
-		cacheControlMaxAgeValue := responseHandler.CacheControlMaxAge()
-		expiresValue := responseHandler.Expires()
-		refreshDelay := max(feedTTLValue, cacheControlMaxAgeValue, expiresValue)
-
-		// Set the next check at with updated arguments.
-		calculatedNextCheckInterval := originalFeed.ScheduleNextCheck(weeklyEntryCount, refreshDelay)
-
-		slog.Debug("Updated next check date",
-			slog.Int64("user_id", userID),
-			slog.Int64("feed_id", feedID),
-			slog.String("feed_url", urllib.RedactedURL(originalFeed.FeedURL)),
-			slog.Int("feed_ttl_minutes", int(feedTTLValue.Minutes())),
-			slog.Int("cache_control_max_age_in_minutes", int(cacheControlMaxAgeValue.Minutes())),
-			slog.Int("expires_in_minutes", int(expiresValue.Minutes())),
-			slog.Int("refresh_delay_in_minutes", int(refreshDelay.Minutes())),
-			slog.Int("calculated_next_check_interval_in_minutes", int(calculatedNextCheckInterval.Minutes())),
-			slog.Time("new_next_check_at", originalFeed.NextCheckAt),
-		)
-
-		originalFeed.Entries = updatedFeed.Entries
-		processor.ProcessFeedEntries(store, originalFeed, userID, forceRefresh)
-
-		// We don't update existing entries when the crawler is enabled (we crawl only inexisting entries).
-		// We also skip updating existing entries if the feed has ignore_entry_updates enabled.
-		// Unless it is forced to refresh.
-		updateExistingEntries := forceRefresh || (!originalFeed.Crawler && !originalFeed.IgnoreEntryUpdates)
-		newEntries, storeErr := store.RefreshFeedEntries(originalFeed.UserID, originalFeed.ID, originalFeed.Entries, updateExistingEntries)
-		if storeErr != nil {
-			localizedError := locale.NewLocalizedErrorWrapper(storeErr, "error.database_error", storeErr)
-			return getTranslatedLocalizedError(store, userID, originalFeed, localizedError)
+		refreshDelay := max(updatedFeed.TTL, responseHandler.CacheControlMaxAge(), responseHandler.Expires())
+		if err := applyFeedRefresh(store, originalFeed, updatedFeed, weeklyEntryCount, refreshDelay, forceRefresh); err != nil {
+			return err
 		}
-
-		userIntegrations, intErr := store.Integration(userID)
-		if intErr != nil {
-			slog.Error("Fetching integrations failed; the refresh process will go on, but no integrations will run this time",
-				slog.Int64("user_id", userID),
-				slog.Int64("feed_id", feedID),
-				slog.Any("error", intErr),
-			)
-		} else if userIntegrations != nil && len(newEntries) > 0 {
-			go integration.PushEntries(originalFeed, newEntries, userIntegrations)
-		}
-
 		originalFeed.EtagHeader = responseHandler.ETag()
 		originalFeed.LastModifiedHeader = responseHandler.LastModified()
-		originalFeed.Language = updatedFeed.Language
-		originalFeed.IconURL = updatedFeed.IconURL
-		iconChecker := icon.NewIconChecker(store, originalFeed)
-		if forceRefresh {
-			iconChecker.UpdateOrCreateFeedIcon()
-		} else {
-			iconChecker.CreateFeedIconIfMissing()
-		}
+
 	} else {
 		slog.Debug("Feed not modified",
 			slog.Int64("user_id", userID),
@@ -387,39 +353,66 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 		}
 	}
 
+	return finishFeedRefresh(store, originalFeed)
+}
+
+func finishFeedRefresh(store *storage.Storage, originalFeed *model.Feed) *locale.LocalizedErrorWrapper {
 	originalFeed.ResetErrorCounter()
 
 	if storeErr := store.UpdateFeed(originalFeed); storeErr != nil {
 		localizedError := locale.NewLocalizedErrorWrapper(storeErr, "error.database_error", storeErr)
-		return getTranslatedLocalizedError(store, userID, originalFeed, localizedError)
+		return getTranslatedLocalizedError(store, originalFeed.UserID, originalFeed, localizedError)
 	}
 
 	return nil
 }
 
-// resolveFoloRefreshScope restores the binding for native scheduler jobs.
-func resolveFoloRefreshScope(store *storage.Storage, feed *model.Feed) (*rsshub.Scope, error) {
-	if os.Getenv("FOLO_ENABLED") != "1" {
-		return nil, nil
+func applyFeedRefresh(store *storage.Storage, originalFeed, updatedFeed *model.Feed, weeklyEntryCount int, refreshDelay time.Duration, forceRefresh bool) *locale.LocalizedErrorWrapper {
+	userID, feedID := originalFeed.UserID, originalFeed.ID
+
+	// Set the next check at with updated arguments.
+	calculatedNextCheckInterval := originalFeed.ScheduleNextCheck(weeklyEntryCount, refreshDelay)
+
+	slog.Debug("Updated next check date",
+		slog.Int64("user_id", userID),
+		slog.Int64("feed_id", feedID),
+		slog.String("feed_url", urllib.RedactedURL(originalFeed.FeedURL)),
+		slog.Int("refresh_delay_in_minutes", int(refreshDelay.Minutes())),
+		slog.Int("calculated_next_check_interval_in_minutes", int(calculatedNextCheckInterval.Minutes())),
+		slog.Time("new_next_check_at", originalFeed.NextCheckAt),
+	)
+
+	originalFeed.Entries = updatedFeed.Entries
+	processor.ProcessFeedEntries(store, originalFeed, userID, forceRefresh)
+
+	// We don't update existing entries when the crawler is enabled (we crawl only inexisting entries).
+	// We also skip updating existing entries if the feed has ignore_entry_updates enabled.
+	// Unless it is forced to refresh.
+	updateExistingEntries := forceRefresh || (!originalFeed.Crawler && !originalFeed.IgnoreEntryUpdates)
+	newEntries, storeErr := store.RefreshFeedEntries(originalFeed.UserID, originalFeed.ID, originalFeed.Entries, updateExistingEntries)
+	if storeErr != nil {
+		localizedError := locale.NewLocalizedErrorWrapper(storeErr, "error.database_error", storeErr)
+		return getTranslatedLocalizedError(store, userID, originalFeed, localizedError)
 	}
-	logical, hub, err := store.FoloRSSHubBinding(context.Background(), feed.UserID, feed.ID)
-	if err != nil {
-		return nil, err
+
+	userIntegrations, intErr := store.Integration(userID)
+	if intErr != nil {
+		slog.Error("Fetching integrations failed; the refresh process will go on, but no integrations will run this time",
+			slog.Int64("user_id", userID),
+			slog.Int64("feed_id", feedID),
+			slog.Any("error", intErr),
+		)
+	} else if userIntegrations != nil && len(newEntries) > 0 {
+		go integration.PushEntries(originalFeed, newEntries, userIntegrations)
 	}
-	if logical == "" {
-		u, err := rsshub.HTTPURL(feed.FeedURL)
-		if err != nil {
-			return nil, nil
-		}
-		return rsshub.OrdinaryScope(u), nil
+
+	originalFeed.Language = updatedFeed.Language
+	originalFeed.IconURL = updatedFeed.IconURL
+	iconChecker := icon.NewIconChecker(store, originalFeed)
+	if forceRefresh {
+		iconChecker.UpdateOrCreateFeedIcon()
+	} else {
+		iconChecker.CreateFeedIconIfMissing()
 	}
-	base, key := os.Getenv("FOLO_RSSHUB_BASE_URL"), os.Getenv("FOLO_RSSHUB_ACCESS_KEY")
-	if hub != nil {
-		base, key = hub.Base, hub.Key
-	}
-	u, err := rsshub.Base(base)
-	if err != nil {
-		return nil, err
-	}
-	return rsshub.InstanceScope(u, key)
+	return nil
 }

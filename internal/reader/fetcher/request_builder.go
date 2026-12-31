@@ -51,6 +51,7 @@ const (
 
 type RequestBuilder struct {
 	foloScope          *rsshub.Scope
+	requestContext     context.Context
 	resourceContext    context.Context
 	headers            http.Header
 	cookie             string
@@ -142,6 +143,11 @@ func (r *RequestBuilder) WithUsernameAndPassword(username, password, siteURL str
 // WithFoloScope binds credentials and any private-network exception to one feed base.
 func (r *RequestBuilder) WithFoloScope(scope *rsshub.Scope) *RequestBuilder {
 	r.foloScope = scope
+	return r
+}
+
+func (r *RequestBuilder) WithContext(ctx context.Context) *RequestBuilder {
+	r.requestContext = ctx
 	return r
 }
 
@@ -376,6 +382,9 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 	client.Transport = routingTransport
 
 	ctx := context.Background()
+	if r.requestContext != nil {
+		ctx = r.requestContext
+	}
 	if r.resourceContext != nil {
 		ctx = r.resourceContext
 	}
