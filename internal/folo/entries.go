@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 package folo
 
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"miniflux.app/v2/internal/model"
+	"miniflux.app/v2/internal/reader/sanitizer"
+	"miniflux.app/v2/internal/reader/scraper"
 	"miniflux.app/v2/internal/storage"
 )
 
@@ -23,12 +26,17 @@ type entryQuery struct {
 type boolPointer = *bool
 
 func yes(v *bool) bool { return v != nil && *v }
-func entryModel(e *model.Entry, content bool) obj {
-	out := obj{"id": idOf(entryKind, e.ID), "title": nullString(e.Title), "url": nullString(e.URL), "author": nullString(e.Author),
-		"description": nil, "publishedAt": iso(e.Date), "insertedAt": iso(e.CreatedAt), "authorUrl": nil, "authorAvatar": nil,
-		"media": []any{}, "categories": e.Tags, "attachments": []any{}, "language": nullString(e.Language), "guid": e.Hash}
+func entryModel(e *model.Entry, content bool, origin string) obj {
+	media, attachments := entryMedia(e, origin)
+	var original any
+	if target := mediaURL(e.URL, "", e.Feed); target != nil {
+		original = e.URL
+	}
+	out := obj{"id": idOf(entryKind, e.ID), "title": nullString(e.Title), "url": original, "author": nullString(e.Author),
+		"description": nullString(sanitizer.TruncateHTML(e.Content, 300)), "publishedAt": iso(e.Date), "insertedAt": iso(e.CreatedAt), "authorUrl": nil, "authorAvatar": nil,
+		"media": media, "categories": e.Tags, "attachments": attachments, "language": nullString(e.Language), "guid": e.Hash}
 	if content {
-		out["content"] = nullString(e.Content)
+		out["content"] = nullString(entryContent(e, e.Content, e.URL, origin))
 	}
 	return out
 }
@@ -118,9 +126,6 @@ func queryBuilder(store *storage.Storage, user int64, q entryQuery) (*storage.En
 		return nil, bad(422, "Invalid sorting direction")
 	}
 	b.WithSorting(order, direction).WithSorting("id", "desc")
-	if !yes(q.WithContent) {
-		b.WithoutContent()
-	}
 	return b, nil
 }
 func visibleFeeds(values []string) (map[int64]bool, error) {
@@ -160,6 +165,8 @@ func (s *server) timeline(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	builder.WithEnclosures()
+	origin := mediaOrigin(r)
 	allowed, err := visibleFeeds(q.FeedIDList)
 	if err != nil {
 		return err
@@ -179,10 +186,11 @@ func (s *server) timeline(w http.ResponseWriter, r *http.Request) error {
 	if q.Limit == 0 {
 		q.Limit = 20
 	}
+	pageSize := max(64, q.Limit)
 	out := []obj{}
 	var boundary time.Time
-	for offset := 0; ; offset += model.MaxEntryLimit {
-		records, err := builder.WithLimit(model.MaxEntryLimit).WithOffset(offset).GetEntries()
+	for offset := 0; ; offset += pageSize {
+		records, err := builder.WithLimit(pageSize).WithOffset(offset).GetEntries()
 		if err != nil {
 			return err
 		}
@@ -196,7 +204,7 @@ func (s *server) timeline(w http.ResponseWriter, r *http.Request) error {
 			if len(out) >= q.Limit && !stamp.Equal(boundary) {
 				return data(w, out)
 			}
-			item := obj{"feeds": feedModel(feed, meta), "entries": entryModel(entry, yes(q.WithContent)), "view": meta.View,
+			item := obj{"feeds": feedModel(feed, meta), "entries": entryModel(entry, yes(q.WithContent), origin), "view": meta.View,
 				"read": entry.Status == model.EntryStatusRead, "from": []string{idOf(feedKind, feed.ID)}}
 			if entry.Starred {
 				item["collections"] = obj{"createdAt": iso(entry.ChangedAt)}
@@ -206,7 +214,7 @@ func (s *server) timeline(w http.ResponseWriter, r *http.Request) error {
 				boundary = stamp
 			}
 		}
-		if len(records) < model.MaxEntryLimit {
+		if len(records) < pageSize {
 			break
 		}
 	}
@@ -267,7 +275,7 @@ func (s *server) mark(w http.ResponseWriter, r *http.Request, status string) err
 	if err := s.store.SetEntriesStatus(uid(r), ids, status); err != nil {
 		return err
 	}
-	return success(w)
+	return s.syncAck(w, r, obj{})
 }
 
 func (s *server) registerEntries() {
@@ -287,7 +295,7 @@ func (s *server) registerEntries() {
 		if f == nil {
 			return data(w, nil)
 		}
-		return data(w, obj{"entries": entryModel(entry, true), "feeds": feedModel(f, meta)})
+		return data(w, obj{"entries": entryModel(entry, true, mediaOrigin(r)), "feeds": feedModel(f, meta)})
 	})
 	s.add("GET /entries/readability", true, func(w http.ResponseWriter, r *http.Request) error {
 		entry, err := s.nativeEntry(r, r.URL.Query().Get("id"))
@@ -297,7 +305,7 @@ func (s *server) registerEntries() {
 		if entry == nil {
 			return data(w, nil)
 		}
-		return data(w, obj{"content": entry.Content})
+		return data(w, readableEntry(r, entry))
 	})
 	s.add("POST /entries/stream", true, func(w http.ResponseWriter, r *http.Request) error {
 		var req struct{ IDs []string }
@@ -324,8 +332,9 @@ func (s *server) registerEntries() {
 			return err
 		}
 		encoder := json.NewEncoder(w)
+		origin := mediaOrigin(r)
 		for _, e := range rows {
-			if err := encoder.Encode(obj{"id": idOf(entryKind, e.ID), "content": e.Content}); err != nil {
+			if err := encoder.Encode(obj{"id": idOf(entryKind, e.ID), "content": entryContent(e, e.Content, e.URL, origin)}); err != nil {
 				return err
 			}
 		}
@@ -361,7 +370,7 @@ func (s *server) registerEntries() {
 		if err != nil {
 			return err
 		}
-		builder.AfterCreatedDate(time.UnixMilli(stamp))
+		builder.WithoutContent().AfterCreatedDate(time.UnixMilli(stamp))
 		for offset := 0; ; offset += model.MaxEntryLimit {
 			entries, err := builder.WithLimit(model.MaxEntryLimit).WithOffset(offset).GetEntries()
 			if err != nil {
@@ -387,7 +396,7 @@ func (s *server) registerEntries() {
 		if err != nil {
 			return err
 		}
-		preview := entryModel(e, true)
+		preview := entryModel(e, true, mediaOrigin(r))
 		preview["feedId"] = idOf(feedKind, e.FeedID)
 		return data(w, preview)
 	})
@@ -396,11 +405,11 @@ func (s *server) registerEntries() {
 		if err != nil {
 			return err
 		}
-		counts, err := s.readCounts(r, view)
+		counts, head, err := s.store.FoloSyncUnreadSnapshot(r.Context(), uid(r), view)
 		if err != nil {
 			return err
 		}
-		return data(w, counts)
+		return wire(w, obj{"code": 0, "data": wireFeedCounts(counts), "lastSyncId": head})
 	})
 	s.add("GET /reads/total-count", true, func(w http.ResponseWriter, r *http.Request) error {
 		counts, err := s.readCounts(r, -1)
@@ -436,7 +445,7 @@ func (s *server) registerEntries() {
 			if err = s.store.SetEntriesStarredState(uid(r), []int64{e.ID}, verb == "POST"); err != nil {
 				return err
 			}
-			return success(w)
+			return s.syncAck(w, r, obj{})
 		})
 	}
 }
@@ -475,7 +484,7 @@ func (s *server) readAll(w http.ResponseWriter, r *http.Request) error {
 	}
 	out := map[string]int{}
 	for offset := 0; ; {
-		rows, err := builder.WithLimit(model.MaxEntryLimit).WithOffset(offset).GetEntries()
+		rows, err := builder.WithoutContent().WithLimit(model.MaxEntryLimit).WithOffset(offset).GetEntries()
 		if err != nil {
 			return err
 		}
@@ -483,13 +492,16 @@ func (s *server) readAll(w http.ResponseWriter, r *http.Request) error {
 		for _, entry := range rows {
 			if entryAllowed(req.entryQuery, allowed, maps[entry.FeedID], entry) &&
 				(req.InsertedBefore <= 0 || entry.CreatedAt.UnixMilli() <= req.InsertedBefore) {
-				out[idOf(feedKind, entry.FeedID)]++
 				ids = append(ids, entry.ID)
 			}
 		}
 		if len(ids) > 0 {
-			if err = s.store.SetEntriesStatus(uid, ids, model.EntryStatusRead); err != nil {
+			changed, err := s.store.FoloMarkEntriesRead(r.Context(), uid, ids)
+			if err != nil {
 				return err
+			}
+			for feedID, count := range changed {
+				out[idOf(feedKind, feedID)] += count
 			}
 		}
 		if len(rows) < model.MaxEntryLimit {
@@ -497,7 +509,22 @@ func (s *server) readAll(w http.ResponseWriter, r *http.Request) error {
 		}
 		offset += len(rows) - len(ids)
 	}
-	return data(w, obj{"read": out})
+	return s.syncAck(w, r, obj{"data": obj{"read": out}})
 }
 
 func isLogical(address string) bool { return strings.HasPrefix(strings.ToLower(address), "rsshub://") }
+
+func readableEntry(r *http.Request, entry *model.Entry) obj {
+	origin := mediaOrigin(r)
+	if target := mediaURL(entry.URL, "", entry.Feed); target != nil {
+		request := articleRequest(r.Context(), target, entry.Feed.UserAgent)
+		base, article, err := scraper.ScrapeWebsite(request, target.String(), entry.Feed.ScraperRules)
+		if err == nil {
+			content := entryContent(entry, article, base, origin)
+			if sanitizer.TruncateHTML(content, 1) != "" {
+				return obj{"content": content, "source": "web"}
+			}
+		}
+	}
+	return obj{"content": entryContent(entry, entry.Content, entry.URL, origin), "source": "feed"}
+}

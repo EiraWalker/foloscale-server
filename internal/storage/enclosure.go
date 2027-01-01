@@ -248,3 +248,18 @@ func (s *Storage) UpdateEnclosure(enclosure *model.Enclosure) error {
 
 	return nil
 }
+
+// UpdateEnclosureProgression changes only the playback position for an
+// enclosure owned by this user and entry. Feed refreshes can update the same
+// enclosure's metadata independently.
+func (s *Storage) UpdateEnclosureProgression(userID, entryID, enclosureID, position int64) (bool, error) {
+	result, err := s.db.Exec(`
+		UPDATE enclosures SET media_progression = $1
+		WHERE user_id = $2 AND entry_id = $3 AND id = $4
+	`, position, userID, entryID, enclosureID)
+	if err != nil {
+		return false, fmt.Errorf("store: unable to save enclosure playback position: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	return rows == 1, err
+}

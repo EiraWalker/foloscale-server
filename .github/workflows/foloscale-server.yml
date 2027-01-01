@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 35
     env:
       FOLOSCALE_TEST_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/postgres?sslmode=disable
-      FOLOSCALE_TEST_SECOND_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/second?sslmode=disable
+      TEST_FOLO_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/postgres?sslmode=disable
     services:
       postgres:
         image: postgres:17-alpine
@@ -75,7 +75,7 @@ jobs:
             --output "type=oci,dest=$RUNNER_TEMP/foloscale.oci.tar" .
           skopeo inspect --raw "oci-archive:$RUNNER_TEMP/foloscale.oci.tar" > "$RUNNER_TEMP/index.json"
           jq -e '[.manifests[].platform | (.os + "/" + .architecture)] | sort == ["linux/amd64","linux/arm64"]' "$RUNNER_TEMP/index.json"
-      - name: Test both binaries and run the full browser acceptance with the amd64 image
+      - name: Start both image platforms and smoke-test Compose
         run: |
           skopeo copy --override-os linux --override-arch arm64 "oci-archive:$RUNNER_TEMP/foloscale.oci.tar" docker-daemon:foloscale-candidate:arm64
           test "$(docker image inspect --format '{{.Architecture}}' foloscale-candidate:arm64)" = arm64
@@ -96,8 +96,7 @@ jobs:
           skopeo copy --override-os linux --override-arch amd64 "oci-archive:$RUNNER_TEMP/foloscale.oci.tar" docker-daemon:foloscale-candidate:amd64
           test "$(docker image inspect --format '{{.Architecture}}' foloscale-candidate:amd64)" = amd64
           docker run --rm foloscale-candidate:amd64 -version
-          docker exec "${{ job.services.postgres.id }}" createdb -U postgres second
-          deploy/test-container.sh foloscale-candidate:amd64 "$RUNNER_TEMP/folo-client"
+          deploy/test-container.sh foloscale-candidate:amd64
       - uses: actions/upload-artifact@v7
         with:
           name: tested-oci-image
@@ -136,21 +135,10 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      FOLOSCALE_TEST_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/postgres?sslmode=disable
-      FOLOSCALE_TEST_SECOND_DATABASE_URL: postgres://postgres:fixture-db-only@127.0.0.1:55432/second?sslmode=disable
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: fixture-db-only
-        ports: ['55432:5432']
-        options: --health-cmd pg_isready --health-interval 3s --health-timeout 4s --health-retries 20
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/foloscale-client
       - name: Pull anonymously and deploy from the public Compose
         env:
           RELEASE_DIGEST: ${{ needs.release.outputs.digest }}
@@ -158,5 +146,4 @@ jobs:
           export DOCKER_CONFIG="$(mktemp -d)"
           ref="$IMAGE@$RELEASE_DIGEST"
           docker pull "$ref"
-          docker exec "${{ job.services.postgres.id }}" createdb -U postgres second
-          deploy/test-container.sh "$ref" "$RUNNER_TEMP/folo-client"
+          deploy/test-container.sh "$ref"

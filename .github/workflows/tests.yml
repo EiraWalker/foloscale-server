@@ -64,3 +64,12 @@ jobs:
       env:
         PGHOST: 127.0.0.1
         PGPASSWORD: postgres
+
+    - name: Verify FoloScale compatibility against an isolated database
+      env:
+        PGPASSWORD: postgres
+        FOLOSCALE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/foloscale_protocol?sslmode=disable
+        TEST_FOLO_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/foloscale_protocol?sslmode=disable
+      run: |
+        createdb -h 127.0.0.1 -U postgres foloscale_protocol
+        go test -timeout 120s ./internal/folo ./internal/rsshub

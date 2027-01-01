@@ -72,12 +72,17 @@ func (r *rssAdapter) buildFeed(baseURL string) *model.Feed {
 	}
 
 	// Get the feed icon URL if defined.
+	var iconURL string
 	if r.rss.Channel.Image != nil {
-		// An empty URL would resolve to the site URL.
-		if iconURL := strings.TrimSpace(r.rss.Channel.Image.URL); iconURL != "" {
-			if absoluteIconURL, err := urllib.ResolveToAbsoluteURL(feed.SiteURL, iconURL); err == nil {
-				feed.IconURL = absoluteIconURL
-			}
+		iconURL = strings.TrimSpace(r.rss.Channel.Image.URL)
+	}
+	if iconURL == "" {
+		iconURL = strings.TrimSpace(r.rss.Channel.ItunesImage.Href)
+	}
+	// An empty URL would resolve to the site URL.
+	if iconURL != "" {
+		if absoluteIconURL, err := urllib.ResolveToAbsoluteURL(feed.SiteURL, iconURL); err == nil {
+			feed.IconURL = absoluteIconURL
 		}
 	}
 
@@ -439,6 +444,12 @@ func findEntryEnclosures(rssItem *rssItem, siteURL string) model.EnclosureList {
 			MimeType: mediaPeerLink.MimeType(),
 			Size:     mediaPeerLink.Size(),
 		})
+	}
+
+	if imageURL := strings.TrimSpace(rssItem.ItunesImage.Href); imageURL != "" {
+		if absolute, err := urllib.ResolveToAbsoluteURL(siteURL, imageURL); err == nil && !duplicates[absolute] {
+			enclosures = append(enclosures, &model.Enclosure{URL: absolute, MimeType: "image/*"})
+		}
 	}
 
 	return enclosures

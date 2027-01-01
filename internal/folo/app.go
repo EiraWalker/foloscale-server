@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 package folo
 
@@ -75,17 +76,20 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 }
 
 type server struct {
-	store        *storage.Storage
-	mux          *http.ServeMux
-	quota        int
-	secure       bool
-	origins      map[string]bool
-	lock         sync.Mutex
-	authMu       sync.Mutex
-	authAttempts map[string]int
-	authWindow   time.Time
-	authSlots    chan struct{}
-	catalog      catalog
+	importsDone   <-chan struct{}
+	store         *storage.Storage
+	mux           *http.ServeMux
+	quota         int
+	secure        bool
+	origins       map[string]bool
+	lock          sync.Mutex
+	authMu        sync.Mutex
+	authAttempts  map[string]int
+	authWindow    time.Time
+	authSlots     chan struct{}
+	upstreamSlots chan struct{}
+	catalogs      map[string]catalogSnapshot
+	catalogMu     sync.Mutex
 }
 type endpoint func(http.ResponseWriter, *http.Request) error
 type userKey struct{}
@@ -97,13 +101,13 @@ func newServer(store *storage.Storage) *server {
 		limit = 500
 	}
 	s := &server{store: store, mux: http.NewServeMux(), quota: limit, secure: os.Getenv("FOLO_SECURE_COOKIE") == "1",
-		origins: make(map[string]bool), authAttempts: make(map[string]int), authSlots: make(chan struct{}, 4)}
+		origins: make(map[string]bool), authAttempts: make(map[string]int), authSlots: make(chan struct{}, 4), upstreamSlots: make(chan struct{}, 12)}
 	for _, origin := range strings.Split(os.Getenv("FOLO_WEB_ORIGINS"), ",") {
 		if origin = strings.TrimSpace(origin); origin != "" {
 			s.origins[origin] = true
 		}
 	}
-	s.catalog = loadCatalog(os.Getenv("FOLO_RSSHUB_ROUTES_FILE"))
+	s.catalogs = make(map[string]catalogSnapshot)
 	return s
 }
 func (s *server) add(pattern string, authenticated bool, fn endpoint) {
@@ -115,17 +119,41 @@ func (s *server) add(pattern string, authenticated bool, fn endpoint) {
 				return
 			}
 			if session == nil {
-				writeProblem(w, bad(401, "Authentication required"))
+				writeProblem(w, bad(401, "Local session expired or missing. Reconnect to your FoloScale server."))
 				return
 			}
 			r = r.WithContext(context.WithValue(r.Context(), userKey{}, session.UserID))
+		}
+		if needsUpstreamSlot(pattern) {
+			select {
+			case s.upstreamSlots <- struct{}{}:
+				defer func() { <-s.upstreamSlots }()
+			default:
+				writeProblem(w, bad(429, "The server is busy fetching feeds. Try again shortly."))
+				return
+			}
 		}
 		if err := fn(w, r); err != nil {
 			writeProblem(w, err)
 		}
 	})
 }
+func needsUpstreamSlot(pattern string) bool {
+	switch pattern {
+	case "POST /discover", "GET /feeds", "GET /feeds/refresh", "GET /feeds/reset",
+		"GET /discover/rsshub", "GET /discover/rsshub/route", "GET /discover/rsshub-analytics",
+		"POST /rsshub", "GET /rsshub/check", "GET /entries/readability":
+		return true
+	default:
+		return false
+	}
+}
+
 func New(store *storage.Storage) http.Handler {
+	return NewWithContext(context.Background(), store)
+}
+
+func NewWithContext(ctx context.Context, store *storage.Storage) http.Handler {
 	s := newServer(store)
 	s.add("GET /healthz", false, func(w http.ResponseWriter, r *http.Request) error {
 		if err := store.Ping(); err != nil {
@@ -134,32 +162,47 @@ func New(store *storage.Storage) http.Handler {
 		return wire(w, obj{"service": "foloscale", "status": "ok"})
 	})
 	s.mux.HandleFunc("GET /connect", connectPage)
-	s.add("GET /status/configs", false, func(w http.ResponseWriter, r *http.Request) error { return data(w, obj{}) })
+	s.add("GET /status/configs", false, func(w http.ResponseWriter, r *http.Request) error {
+		return data(w, obj{"mode": "self-hosted", "capabilities": obj{
+			"localPassword": !config.Opts.DisableLocalAuth(), "apiKeyAuthentication": config.Opts.HasAPI(),
+			"rss": true, "rsshub": true, "rsshubCatalog": true, "rsshubInstances": true,
+			"opml": true, "categories": true, "feedRefresh": true, "feedReset": true,
+			"sync": true, "settings": true, "readability": true, "imageProxy": true,
+			"notificationsView": true, "pushDelivery": false, "officialAccounts": false,
+		}, "subscriptionLimit": s.quota})
+	})
 	s.add("GET /better-auth/get-session", false, s.getSession)
+	s.add("GET /whoami", false, s.getSession)
 	s.add("POST /better-auth/sign-in/email", false, s.signIn)
+	s.add("POST /better-auth/sign-in/api-key", false, s.signInWithAPIKey)
 	s.add("POST /better-auth/sign-out", false, s.signOut)
 	s.add("GET /better-auth/get-providers", false, func(w http.ResponseWriter, r *http.Request) error {
-		return wire(w, obj{"credential": obj{"id": "credential", "name": "Email", "color": "", "icon": "", "icon64": ""}})
+		return wire(w, obj{"credential": obj{"id": "credential", "name": "Miniflux username", "color": "", "icon": "", "icon64": ""}})
 	})
-	for _, path := range []string{"GET /sync/state", "GET /sync/delta"} {
-		s.add(path, true, func(w http.ResponseWriter, r *http.Request) error { return bad(404, "Full refresh required") })
-	}
 	for _, path := range []string{"GET /inboxes/list", "GET /trending/feeds", "GET /actions"} {
 		s.add(path, true, func(w http.ResponseWriter, r *http.Request) error { return data(w, []any{}) })
 	}
-	s.add("GET /settings", true, func(w http.ResponseWriter, r *http.Request) error {
-		return wire(w, obj{"code": 0, "settings": obj{}, "updated": obj{}})
-	})
+	s.registerSync()
 	s.registerFeeds()
+	s.registerManagement()
 	s.registerEntries()
+	s.add("GET /media/image/{digest}/{resource}", false, imageProxy)
+	s.add("PUT /entries/media-progress", true, s.saveMediaProgress)
 	s.registerRSSHub()
 	s.registerOPML()
+	s.registerImportJobs()
+	if store != nil {
+		s.importsDone = s.runImports(ctx)
+	}
 	return s
 }
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	if r.URL.Path != "/" {
+		r.URL.Path = strings.TrimRight(r.URL.Path, "/")
+	}
 	origin := r.Header.Get("Origin")
 	scheme := "http"
 	if r.TLS != nil || s.secure {
@@ -178,7 +221,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, bad(403, "Origin is not allowed"))
 			return
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", r.Header.Get("Access-Control-Request-Headers"))
 		w.Header().Add("Vary", "Access-Control-Request-Headers")
 		w.WriteHeader(204)
@@ -188,12 +231,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, bad(403, "Origin is not allowed"))
 		return
 	}
-	if r.URL.Path == "/feeds/refresh" && r.Header.Get("Sec-Fetch-Site") == "cross-site" && !known {
-		writeProblem(w, bad(403, "Origin is not allowed"))
-		return
-	}
-	if r.URL.Path != "/" {
-		r.URL.Path = strings.TrimRight(r.URL.Path, "/")
+	if (r.URL.Path == "/feeds/refresh" || r.URL.Path == "/feeds/reset") && !known {
+		// These legacy GET endpoints write state. Sibling sites also require an explicit origin.
+		site := r.Header.Get("Sec-Fetch-Site")
+		if origin != "" || site == "same-site" || site == "cross-site" {
+			writeProblem(w, bad(403, "Origin is not allowed"))
+			return
+		}
 	}
 	_, pattern := s.mux.Handler(r)
 	if pattern == "" {
@@ -253,26 +297,37 @@ const cookieSuffix = "better-auth.session_token"
 
 var tokenPattern = regexp.MustCompile(`^fs_[A-Za-z0-9_-]{43}$`)
 
-func (s *server) cookieName() string {
-	if s.secure {
+func (s *server) cookieName(r *http.Request) string {
+	if s.secure || r.TLS != nil {
 		return "__Secure-" + cookieSuffix
 	}
 	return cookieSuffix
 }
-func (s *server) cookie(w http.ResponseWriter, token string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: token, Path: "/", MaxAge: maxAge, Secure: s.secure, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+
+const sessionLifetime = 7 * 24 * time.Hour
+
+func (s *server) cookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName(r), Value: token, Path: "/", MaxAge: maxAge,
+		Secure: s.secure || r.TLS != nil, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 }
-func (s *server) session(r *http.Request) (*storage.FoloSession, error) {
+func (s *server) sessionToken(r *http.Request) string {
 	token := ""
 	if authorization := r.Header.Get("Authorization"); authorization != "" {
 		scheme, value, ok := strings.Cut(authorization, " ")
 		if ok && strings.EqualFold(scheme, "Bearer") {
 			token = value
 		}
-	} else if c, err := r.Cookie(s.cookieName()); err == nil {
+	} else if c, err := r.Cookie(s.cookieName(r)); err == nil {
 		token = c.Value
 	}
 	if !tokenPattern.MatchString(token) {
+		return ""
+	}
+	return token
+}
+func (s *server) session(r *http.Request) (*storage.FoloSession, error) {
+	token := s.sessionToken(r)
+	if token == "" {
 		return nil, nil
 	}
 	hash := sha256.Sum256([]byte(token))
@@ -296,8 +351,20 @@ func (s *server) getSession(w http.ResponseWriter, r *http.Request) error {
 	if user == nil {
 		return wire(w, nil)
 	}
+	// Cookie clients renew at most once a day. An expired session must sign in again.
+	if r.Header.Get("Authorization") == "" && time.Until(sess.Expires) < sessionLifetime-24*time.Hour {
+		expires, err := s.store.ExtendFoloSession(r.Context(), sess.ID, time.Now().Add(sessionLifetime))
+		if err != nil {
+			return err
+		}
+		if expires.IsZero() {
+			return wire(w, nil)
+		}
+		sess.Expires = expires
+		s.cookie(w, r, s.sessionToken(r), int(time.Until(expires).Seconds()))
+	}
 	return wire(w, obj{"code": 0, "user": publicUser(user), "role": "free", "feedSubscriptionLimit": s.quota, "rsshubSubscriptionLimit": nil,
-		"session": obj{"id": idOf(sessionKind, sess.ID), "userId": idOf(userKind, sess.UserID), "createdAt": iso(sess.Created), "updatedAt": iso(sess.Created), "expiresAt": iso(sess.Expires)}})
+		"session": obj{"id": idOf(sessionKind, sess.ID), "userId": idOf(userKind, sess.UserID), "createdAt": iso(sess.Created), "updatedAt": iso(sess.Expires.Add(-sessionLifetime)), "expiresAt": iso(sess.Expires)}})
 }
 func (s *server) loginAllowed(name string) bool {
 	s.authMu.Lock()
@@ -344,21 +411,52 @@ func (s *server) signIn(w http.ResponseWriter, r *http.Request) error {
 	if user == nil {
 		return bad(401, "Invalid username or password")
 	}
+	s.authMu.Lock()
+	delete(s.authAttempts, name)
+	s.authMu.Unlock()
+	return s.createSession(w, r, user)
+}
+
+func (s *server) signInWithAPIKey(w http.ResponseWriter, r *http.Request) error {
+	if !config.Opts.HasAPI() {
+		return bad(403, "Miniflux API access is disabled")
+	}
+	var body struct{ APIKey string }
+	if err := decode(w, r, &body); err != nil {
+		return err
+	}
+	key := strings.TrimSpace(body.APIKey)
+	if len(key) < 32 || len(key) > 128 || tokenPattern.MatchString(key) {
+		return bad(422, "Enter a Miniflux API key")
+	}
+	if !s.loginAllowed("api-key") {
+		return bad(429, "Try signing in again later")
+	}
+	user, err := s.store.UserByAPIKey(key)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return bad(401, "Invalid Miniflux API key")
+	}
+	if err := s.store.SetAPIKeyUsedTimestamp(user.ID, key); err != nil {
+		return err
+	}
+	return s.createSession(w, r, user)
+}
+
+func (s *server) createSession(w http.ResponseWriter, r *http.Request, user *model.User) error {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return err
 	}
 	token := "fs_" + base64.RawURLEncoding.EncodeToString(raw)
 	hash := sha256.Sum256([]byte(token))
-	const days = 7 * 24 * time.Hour
-	if err := s.store.CreateFoloSession(r.Context(), user.ID, hash[:], time.Now().Add(days)); err != nil {
+	if err := s.store.CreateFoloSession(r.Context(), user.ID, hash[:], time.Now().Add(sessionLifetime)); err != nil {
 		return err
 	}
-	s.authMu.Lock()
-	delete(s.authAttempts, name)
-	s.authMu.Unlock()
-	s.cookie(w, token, int(days.Seconds()))
-	return wire(w, obj{"redirect": false, "token": token, "user": publicUser(user)})
+	s.cookie(w, r, token, int(sessionLifetime.Seconds()))
+	return wire(w, obj{"redirect": false, "user": publicUser(user)})
 }
 func (s *server) signOut(w http.ResponseWriter, r *http.Request) error {
 	session, err := s.session(r)
@@ -370,6 +468,6 @@ func (s *server) signOut(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	s.cookie(w, "", -1)
+	s.cookie(w, r, "", -1)
 	return wire(w, obj{"success": true})
 }

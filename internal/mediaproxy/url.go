@@ -13,6 +13,37 @@ import (
 	"miniflux.app/v2/internal/config"
 )
 
+// SignedURLParts encodes a remote URL and signs it for one proxy route.
+// A nonempty purpose keeps specialized proxy routes separate from Miniflux's
+// existing proxy and from each other.
+func SignedURLParts(mediaURL, purpose string) (digest, encodedURL string) {
+	payload := []byte(mediaURL)
+	return base64.URLEncoding.EncodeToString(signURL(payload, purpose)), base64.URLEncoding.EncodeToString(payload)
+}
+
+// VerifyURLParts decodes and authenticates the URL for the supplied purpose.
+func VerifyURLParts(digest, encodedURL, purpose string) (string, bool) {
+	provided, err := base64.URLEncoding.DecodeString(digest)
+	if err != nil {
+		return "", false
+	}
+	payload, err := base64.URLEncoding.DecodeString(encodedURL)
+	if err != nil || !hmac.Equal(provided, signURL(payload, purpose)) {
+		return "", false
+	}
+	return string(payload), true
+}
+
+func signURL(payload []byte, purpose string) []byte {
+	mac := hmac.New(sha256.New, config.Opts.MediaProxyPrivateKey())
+	if purpose != "" {
+		mac.Write([]byte(purpose))
+		mac.Write([]byte{0})
+	}
+	mac.Write(payload)
+	return mac.Sum(nil)
+}
+
 func ProxifyRelativeURL(mediaURL string) string {
 	if mediaURL == "" {
 		return ""
@@ -22,14 +53,9 @@ func ProxifyRelativeURL(mediaURL string) string {
 		return proxifyURLWithCustomProxy(mediaURL, customProxyURL)
 	}
 
-	mediaURLBytes := []byte(mediaURL)
-
-	mac := hmac.New(sha256.New, config.Opts.MediaProxyPrivateKey())
-	mac.Write(mediaURLBytes)
-	digest := mac.Sum(nil)
-
 	// Preserve the configured base path so proxied URLs still work when Miniflux is served from a subfolder.
-	return fmt.Sprintf("%s/proxy/%s/%s", config.Opts.BasePath(), base64.URLEncoding.EncodeToString(digest), base64.URLEncoding.EncodeToString(mediaURLBytes))
+	digest, encodedURL := SignedURLParts(mediaURL, "")
+	return fmt.Sprintf("%s/proxy/%s/%s", config.Opts.BasePath(), digest, encodedURL)
 }
 
 func ProxifyAbsoluteURL(mediaURL string) string {

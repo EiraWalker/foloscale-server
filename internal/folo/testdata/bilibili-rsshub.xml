@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Bilibili RSSHub fixture</title>
+    <link>https://space.bilibili.com/946974</link>
+    <description>Small fixture with the shape of an RSSHub video feed</description>
+    <itunes:image href="https://cdn.example.org/channel.png"/>
+    <item>
+      <title>Video with a cover in the description</title>
+      <link>https://www.bilibili.com/video/BV1xx411c7mD</link>
+      <guid>video-html</guid>
+      <description><![CDATA[<img src="//i0.hdslb.com/bfs/archive/fixture.jpg" width="640" height="360">
+      <img src="https://cdn.example.org/tracker.gif" width="1" height="1">
+      <iframe src="//player.bilibili.com/player.html?bvid=BV1xx411c7mD" allowfullscreen></iframe>
+      <p>Video description.</p>]]></description>
+    </item>
+    <item>
+      <title>Video with Media RSS and an audio enclosure</title>
+      <link>https://video.example.org/media</link>
+      <guid>video-enclosures</guid>
+      <description><![CDATA[<img src="https://cdn.example.org/cover.jpg" width="1280" height="720">]]></description>
+      <media:content url="https://cdn.example.org/video.mp4" type="video/mp4" fileSize="400">
+        <media:thumbnail url="https://cdn.example.org/cover.jpg"/>
+      </media:content>
+      <enclosure url="https://cdn.example.org/episode.mp3" type="audio/mpeg" length="123"/>
+      <itunes:image href="https://cdn.example.org/episode.png"/>
+    </item>
+    <item>
+      <title>Article with no media</title>
+      <link>https://news.example.org/article</link>
+      <guid>article</guid>
+      <description>A description without images.</description>
+    </item>
+  </channel>
+</rss>

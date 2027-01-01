@@ -38,8 +38,10 @@ func startDaemon(store *storage.Storage) {
 
 	var httpServers []*http.Server
 	var certReloadFn func()
+	httpCtx, stopHTTPWork := context.WithCancel(context.Background())
+	defer stopHTTPWork()
 	if config.Opts.HasHTTPService() {
-		httpServers, certReloadFn = server.StartWebServer(store, pool)
+		httpServers, certReloadFn = server.StartWebServer(httpCtx, store, pool)
 	}
 
 	metricsCtx, cancelMetrics := context.WithCancel(context.Background())
@@ -83,6 +85,7 @@ func startDaemon(store *storage.Storage) {
 		case <-stop:
 			slog.Debug("Shutting down the process")
 			cancelMetrics()
+			stopHTTPWork()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 

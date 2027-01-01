@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright The Miniflux Authors. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 package rsshub
 
@@ -11,6 +12,25 @@ import (
 )
 
 const Prefix = "rsshub://"
+const PublicBase = "https://rsshub.app/"
+
+type FetchTarget struct {
+	URL   string
+	Scope *Scope
+}
+
+// PublicLogical accepts only the official HTTPS RSSHub origin.
+func PublicLogical(u *url.URL) (string, bool) {
+	if u.Scheme != "https" || u.Host != "rsshub.app" || u.Path == "/" {
+		return "", false
+	}
+	address := Prefix + strings.TrimPrefix(u.EscapedPath(), "/")
+	if u.RawQuery != "" {
+		address += "?" + u.RawQuery
+	}
+	logical, err := Logical(address)
+	return logical, err == nil
+}
 
 var namespace = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
@@ -18,6 +38,7 @@ type Scope struct {
 	Base    *url.URL
 	Key     string
 	Private bool
+	RSSHub  bool
 }
 
 func HTTPURL(value string) (*url.URL, error) {
@@ -29,7 +50,7 @@ func HTTPURL(value string) (*url.URL, error) {
 		return nil, errors.New("invalid HTTP URL")
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if port := u.Port(); port != "" && !(u.Scheme == "https" && port == "443") && !(u.Scheme == "http" && port == "80") {
+	if port := u.Port(); port != "" && (u.Scheme != "https" || port != "443") && (u.Scheme != "http" || port != "80") {
 		host = net.JoinHostPort(host, port)
 	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
@@ -86,7 +107,7 @@ func InstanceScope(base *url.URL, key string) (*Scope, error) {
 	if base.Scheme != "https" && !private {
 		return nil, errors.New("RSSHub requires HTTPS or an explicitly trusted base")
 	}
-	return &Scope{Base: base, Key: key, Private: private}, nil
+	return &Scope{Base: base, Key: key, Private: private, RSSHub: true}, nil
 }
 func OrdinaryScope(target *url.URL) *Scope {
 	for _, item := range strings.Split(os.Getenv("FOLO_TRUSTED_FEED_BASES"), ",") {
@@ -115,7 +136,23 @@ func Logical(value string) (string, error) {
 			return "", errors.New("invalid RSSHub path")
 		}
 	}
-	return Prefix + raw, nil
+	_, query, hasQuery := strings.Cut(raw, "?")
+	if hasQuery {
+		values, err := url.ParseQuery(query)
+		if err != nil {
+			return "", errors.New("invalid RSSHub query")
+		}
+		for name := range values {
+			switch strings.ToLower(name) {
+			case "key", "code", "token", "access_key", "access_token", "api_key", "apikey", "authorization", "auth", "cookie", "password", "secret":
+				delete(values, name)
+			}
+		}
+		if canonical := values.Encode(); canonical != "" {
+			return Prefix + path + "?" + canonical, nil
+		}
+	}
+	return Prefix + path, nil
 }
 func Resolve(logical string, base *url.URL) (*url.URL, error) {
 	parsed, err := Logical(logical)

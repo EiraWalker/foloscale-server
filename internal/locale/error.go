@@ -23,6 +23,11 @@ func (l *LocalizedErrorWrapper) Error() error {
 	return l.originalErr
 }
 
+// TranslationKey identifies the error without interpolation of potentially sensitive arguments.
+func (l *LocalizedErrorWrapper) TranslationKey() string {
+	return l.translationKey
+}
+
 func (l *LocalizedErrorWrapper) Translate(language string) string {
 	if l.translationKey == "" {
 		if l.originalErr == nil {
