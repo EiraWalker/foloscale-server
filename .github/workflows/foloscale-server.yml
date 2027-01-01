@@ -37,7 +37,7 @@ jobs:
             [[ "$GITHUB_REF_NAME" =~ ^foloscale-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
             git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           fi
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
       - name: Run Go tests and vet
