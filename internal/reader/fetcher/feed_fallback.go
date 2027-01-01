@@ -23,6 +23,17 @@ import (
 
 type FeedTarget = rsshub.FetchTarget
 
+type importTraceKey struct{}
+
+type importTrace struct {
+	jobID    string
+	position int64
+}
+
+func WithImportTrace(ctx context.Context, jobID string, position int64) context.Context {
+	return context.WithValue(ctx, importTraceKey{}, importTrace{jobID, position})
+}
+
 type FeedFailure struct {
 	Code       string
 	Retryable  bool
@@ -132,6 +143,10 @@ func (r *RequestBuilder) FetchFeedChecked(ctx context.Context, targets []FeedTar
 		return nil, FeedFailure{Code: "destination_blocked", Retryable: false}
 	}
 	total, cancel := context.WithTimeout(ctx, time.Duration(BoundedEnv("FOLO_FETCH_TOTAL_SECONDS", 20, 60))*time.Second)
+	logger := slog.Default()
+	if trace, ok := ctx.Value(importTraceKey{}).(importTrace); ok {
+		logger = logger.With("import_job", trace.jobID, "position", trace.position)
+	}
 	attemptTimeout := time.Duration(BoundedEnv("FOLO_FETCH_ATTEMPT_SECONDS", 5, 30)) * time.Second
 	var plan []struct {
 		target   FeedTarget
@@ -173,9 +188,10 @@ func (r *RequestBuilder) FetchFeedChecked(ctx context.Context, targets []FeedTar
 		}{targets[0], "direct"})
 	}
 	var failure FeedFailure
+	var retryableProviderFailure FeedFailure
+	var retryableProviderURL string
 	var reasons []string
 	blockedTargets := map[string]bool{}
-	lastTarget := ""
 	seen := map[string]bool{}
 	attempt := 0
 	for _, step := range plan {
@@ -235,6 +251,7 @@ func (r *RequestBuilder) FetchFeedChecked(ctx context.Context, targets []FeedTar
 			break
 		}
 		start := time.Now()
+		attemptLog := logger.With("attempt", attempt, "route", routeKind(step.target), "strategy", step.strategy, "target_host", u.Hostname())
 		run, stop := context.WithTimeout(total, attemptTimeout)
 		b.WithContext(run)
 		b.clientTimeout = 0 // attempt and total contexts also cover body reads
@@ -247,7 +264,7 @@ func (r *RequestBuilder) FetchFeedChecked(ctx context.Context, targets []FeedTar
 			err = check(response)
 		}
 		if err == nil && status < 400 {
-			slog.Info("Feed attempt completed", "attempt", attempt, "route", routeKind(step.target), "strategy", step.strategy, "status", status, "duration_ms", time.Since(start).Milliseconds())
+			attemptLog.InfoContext(ctx, "Feed attempt completed", "status", status, "duration_ms", time.Since(start).Milliseconds())
 			response.Body = &feedBody{ReadCloser: response.Body, release: func() { stop(); release(); cancel() }}
 			return response, nil
 		}
@@ -255,24 +272,33 @@ func (r *RequestBuilder) FetchFeedChecked(ctx context.Context, targets []FeedTar
 		if status == http.StatusTooManyRequests {
 			failure.RetryAfter = NewResponseHandler(response, nil).ParseRetryDelay()
 		}
+		isRSSHub := step.target.Scope != nil && step.target.Scope.RSSHub
+		providerRejected := isRSSHub && (failure.Code == "authentication" || failure.Code == "invalid_feed" ||
+			failure.Code == "http_404" || failure.Code == "http_410")
+		if isRSSHub && failure.Retryable && !retryableProviderFailure.Retryable {
+			retryableProviderFailure, retryableProviderURL = failure, step.target.URL
+		}
 		reason := failure.Code
 		if status >= 400 {
 			reason = fmt.Sprintf("HTTP %d", status)
 		}
 		reasons = append(reasons, reason)
-		lastTarget = step.target.URL
 		release()
 		stop()
 		if response != nil {
 			response.Body.Close()
 		}
-		slog.Info("Feed attempt failed", "attempt", attempt, "route", routeKind(step.target), "strategy", step.strategy, "status", status, "duration_ms", time.Since(start).Milliseconds(), "reason", failure.Code)
+		attemptLog.InfoContext(ctx, "Feed attempt failed", "status", status, "duration_ms", time.Since(start).Milliseconds(), "reason", failure.Code)
 		if !failure.Retryable {
 			// Authentication and provider-specific errors may be resolved by a
 			// different *configured* instance, never by another proxy to the same URL.
-			if step.target.Scope != nil && step.target.Scope.RSSHub &&
-				(failure.Code == "authentication" || failure.Code == "invalid_feed" || failure.Code == "http_404" || failure.Code == "http_410") {
-				blockedTargets[lastTarget] = true
+			if providerRejected {
+				blockedTargets[step.target.URL] = true
+				// A different provider's rejection cannot make an earlier
+				// temporary failure permanent.
+				if retryableProviderFailure.Retryable && step.target.URL != retryableProviderURL {
+					failure = retryableProviderFailure
+				}
 			} else {
 				break
 			}
@@ -282,7 +308,7 @@ func (r *RequestBuilder) FetchFeedChecked(ctx context.Context, targets []FeedTar
 		failure = FeedFetchFailure(total.Err(), 0)
 	}
 	cancel()
-	slog.Warn("Feed fetch exhausted", "attempts", attempt, "reason", failure.Code)
+	logger.WarnContext(ctx, "Feed fetch exhausted", "attempts", attempt, "reason", failure.Code)
 	if len(reasons) == 0 {
 		return nil, failure
 	}

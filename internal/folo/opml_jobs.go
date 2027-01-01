@@ -234,6 +234,7 @@ func (s *server) runImports(ctx context.Context) <-chan struct{} {
 }
 
 func (s *server) runImportItem(parent context.Context, item *storage.FoloImportItem) {
+	parent = fetcher.WithImportTrace(parent, item.Job, item.Index)
 	ctx, cancel := context.WithTimeout(parent, 70*time.Second)
 	defer cancel()
 	go func() {

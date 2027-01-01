@@ -258,6 +258,12 @@ func TestFoloDiscoveryIntegration(t *testing.T) {
 		t.Fatalf("failure is not diagnostic and redacted: %s", failure)
 	}
 	assertAttempts("one", "two", "three")
+	configure(map[string]int{"one": 503, "two": 403, "three": 404}, nil)
+	failure = request("GET", refresh, "", 502).Body.String()
+	if !strings.Contains(failure, "upstream") || !strings.Contains(failure, "HTTP 403") {
+		t.Fatalf("provider rejection masked the temporary primary failure: %s", failure)
+	}
+	assertAttempts("one", "two", "three")
 	detail := request("GET", "/feeds?id="+followed.Feed.ID, "", 200)
 	if !strings.Contains(detail.Body.String(), "Video preview three") {
 		t.Fatalf("refresh failure lost the previous entries: %s", detail.Body)
