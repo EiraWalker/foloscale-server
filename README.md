@@ -6,7 +6,7 @@
 
 Miniflux's native RSS/Atom reader, PostgreSQL storage, and scheduling engine — extended with an independent Folo compatibility layer and an optional Web interface.
 
-[Quick start](#quick-start) · [Configuration](#configuration) · [Client repository](https://github.com/EiraWalker/folo-client) · [Container builds](https://github.com/EiraWalker/miniflux-folo/actions/workflows/foloscale-server.yml)
+[Quick start](#quick-start) · [Configuration](#configuration) · [Client repository](https://github.com/EiraWalker/folo-client) · [Container builds](https://github.com/EiraWalker/foloscale-server/actions/workflows/foloscale-server.yml)
 
 ![Go](https://img.shields.io/badge/Go-1.27-00ADD8) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1) ![Container](https://img.shields.io/badge/container-amd64%20%7C%20arm64-2496ED) ![License](https://img.shields.io/badge/license-Apache--2.0-64748b)
 
@@ -46,8 +46,8 @@ Folo routes live under [internal/folo](internal/folo). The existing Miniflux API
 Requirements: Docker Engine with Compose v2, a supported Linux host/container platform, and access to the published image.
 
 ```bash
-git clone --branch main https://github.com/EiraWalker/miniflux-folo.git
-cd miniflux-folo/deploy
+git clone --branch main https://github.com/EiraWalker/foloscale-server.git
+cd foloscale-server/deploy
 cp .env.example .env
 ```
 

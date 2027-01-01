@@ -9,7 +9,7 @@ RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
     go build -trimpath -buildvcs=false -o /out/miniflux-folo .
 
 FROM gcr.io/distroless/static-debian12:nonroot
-LABEL org.opencontainers.image.source="https://github.com/EiraWalker/miniflux-folo" \
+LABEL org.opencontainers.image.source="https://github.com/EiraWalker/foloscale-server" \
       org.opencontainers.image.title="FoloScale server" \
       org.opencontainers.image.description="Miniflux-derived FoloScale server with built-in Folo Web" \
       org.opencontainers.image.licenses="Apache-2.0 AND AGPL-3.0-only"

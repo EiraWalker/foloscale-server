@@ -8,8 +8,8 @@
 
 ```sh
 mkdir foloscale && cd foloscale
-curl -fLO https://raw.githubusercontent.com/EiraWalker/miniflux-folo/main/deploy/compose.yaml
-curl -fLO https://raw.githubusercontent.com/EiraWalker/miniflux-folo/main/deploy/.env.example
+curl -fLO https://raw.githubusercontent.com/EiraWalker/foloscale-server/main/deploy/compose.yaml
+curl -fLO https://raw.githubusercontent.com/EiraWalker/foloscale-server/main/deploy/.env.example
 umask 077
 cp .env.example .env
 ```
