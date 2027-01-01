@@ -1,5 +1,5 @@
 name: Prepare pinned Folo client
-description: Fetch the public, locked client revision and install its build dependencies
+description: Fetch only the public, locked client revision and install its test dependencies
 runs:
   using: composite
   steps:
@@ -21,4 +21,6 @@ runs:
     - shell: bash
       working-directory: ${{ runner.temp }}/folo-client
       run: |
-        pnpm --filter @follow/web... --filter Folo install --frozen-lockfile --ignore-scripts
+        pnpm --filter @follow/web... --filter Folo --filter folocli... install --frozen-lockfile --ignore-scripts
+        pnpm --filter Folo exec playwright install --with-deps chromium
+        pnpm --filter folocli build
