@@ -4,6 +4,7 @@
 package server // import "miniflux.app/v2/internal/http/server"
 
 import (
+	"context"
 	"net/http"
 	"os"
 
@@ -19,6 +20,10 @@ import (
 
 // NewRouter returns the HTTP handler that serves all Miniflux routes.
 func NewRouter(store *storage.Storage, pool *worker.Pool) http.Handler {
+	return newRouter(context.Background(), store, pool)
+}
+
+func newRouter(ctx context.Context, store *storage.Storage, pool *worker.Pool) http.Handler {
 	readinessProbe := newReadinessProbe(store)
 
 	// Application routes served under the base path.
@@ -27,7 +32,7 @@ func NewRouter(store *storage.Storage, pool *worker.Pool) http.Handler {
 	appMux.HandleFunc("GET /healthcheck", readinessProbe)
 	var foloHandler http.Handler
 	if os.Getenv("FOLO_ENABLED") == "1" {
-		foloHandler = folo.New(store)
+		foloHandler = folo.NewWithContext(ctx, store)
 		appMux.Handle("/folo/", http.StripPrefix("/folo", foloHandler))
 	}
 

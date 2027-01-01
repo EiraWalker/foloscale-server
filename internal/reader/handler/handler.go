@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"os"
 	"time"
 
@@ -129,6 +130,19 @@ func CreateFeedWithFoloScope(store *storage.Storage, userID int64, feedCreationR
 		return nil, locale.NewLocalizedErrorWrapper(ErrCategoryNotFound, "error.category_not_found")
 	}
 
+	subscription, aliases, failure := fetchNewFeed(context.Background(), feedCreationRequest, scope, false, nil)
+	if failure != nil {
+		return nil, failure
+	}
+	for _, addr := range aliases {
+		if store.FeedURLExists(userID, addr) {
+			return nil, locale.NewLocalizedErrorWrapper(ErrDuplicatedFeed, "error.duplicated_feed")
+		}
+	}
+	return storeNewFeed(store, userID, feedCreationRequest, subscription, subscription.FeedURL, store.CreateFeed)
+}
+
+func fetchNewFeed(ctx context.Context, feedCreationRequest *model.FeedCreationRequest, scope *rsshub.Scope, reliable bool, retry func()) (*model.Feed, []string, *locale.LocalizedErrorWrapper) {
 	requestBuilder := fetcher.NewRequestBuilder().
 		WithFoloScope(scope).
 		WithUsernameAndPassword(feedCreationRequest.Username, feedCreationRequest.Password, feedCreationRequest.FeedURL).
@@ -142,36 +156,89 @@ func CreateFeedWithFoloScope(store *storage.Storage, userID int64, feedCreationR
 		IgnoreTLSErrors(feedCreationRequest.AllowSelfSignedCertificates).
 		DisableHTTP2(feedCreationRequest.DisableHTTP2)
 
-	responseHandler := fetcher.NewResponseHandler(requestBuilder.ExecuteRequest(feedCreationRequest.FeedURL))
+	var response *http.Response
+	var err error
+	var fetchedBody []byte
+	if reliable {
+		response, err = requestBuilder.FetchFeedChecked(ctx, []rsshub.FetchTarget{{URL: feedCreationRequest.FeedURL, Scope: scope}}, retry, func(response *http.Response) error {
+			var failure *locale.LocalizedErrorWrapper
+			fetchedBody, failure = fetcher.NewResponseHandler(response, nil).ReadBody(config.Opts.HTTPClientMaxBodySize())
+			if failure != nil {
+				return failure.Error()
+			}
+			return nil
+		})
+	} else {
+		response, err = requestBuilder.ExecuteRequest(feedCreationRequest.FeedURL)
+	}
+	responseHandler := fetcher.NewResponseHandler(response, err)
 	defer responseHandler.Close()
 
 	if localizedError := responseHandler.LocalizedError(); localizedError != nil {
-		slog.Warn("Unable to fetch feed", slog.String("feed_url", urllib.RedactedURL(feedCreationRequest.FeedURL)), slog.Any("error", localizedError.Error()))
-		return nil, localizedError
+		if !reliable {
+			slog.Warn("Unable to fetch feed", slog.String("feed_url", urllib.RedactedURL(feedCreationRequest.FeedURL)), slog.Any("error", localizedError.Error()))
+		}
+		return nil, nil, localizedError
 	}
 
-	responseBody, localizedError := responseHandler.ReadBody(config.Opts.HTTPClientMaxBodySize())
+	responseBody := fetchedBody
+	var localizedError *locale.LocalizedErrorWrapper
+	if !reliable {
+		responseBody, localizedError = responseHandler.ReadBody(config.Opts.HTTPClientMaxBodySize())
+	}
 	if localizedError != nil {
-		slog.Warn("Unable to fetch feed", slog.String("feed_url", urllib.RedactedURL(feedCreationRequest.FeedURL)), slog.Any("error", localizedError.Error()))
-		return nil, localizedError
+		if !reliable {
+			slog.Warn("Unable to fetch feed", slog.String("feed_url", urllib.RedactedURL(feedCreationRequest.FeedURL)), slog.Any("error", localizedError.Error()))
+		}
+		return nil, nil, localizedError
 	}
 
 	feedURL := requestBuilder.FeedURLAfterRedirect(feedCreationRequest.FeedURL, responseHandler.EffectiveURL())
-	if store.FeedURLExists(userID, feedURL) || store.FeedURLExists(userID, responseHandler.EffectiveURL()) {
-		return nil, locale.NewLocalizedErrorWrapper(ErrDuplicatedFeed, "error.duplicated_feed")
-	}
 
 	subscription, parseErr := parser.ParseFeed(responseHandler.EffectiveURL(), bytes.NewReader(responseBody))
 	if parseErr != nil {
-		return nil, locale.NewLocalizedErrorWrapper(parseErr, "error.unable_to_parse_feed", parseErr)
+		return nil, nil, locale.NewLocalizedErrorWrapper(parseErr, "error.unable_to_parse_feed", parseErr)
 	}
 
 	subscription.EtagHeader = responseHandler.ETag()
 	subscription.LastModifiedHeader = responseHandler.LastModified()
-	return storeNewFeed(store, userID, feedCreationRequest, subscription, feedURL, store.CreateFeed)
+	subscription.FeedURL = feedURL
+	return subscription, []string{feedCreationRequest.FeedURL, responseHandler.EffectiveURL()}, nil
 }
 
 func storeNewFeed(store *storage.Storage, userID int64, feedCreationRequest *model.FeedCreationRequest, subscription *model.Feed, feedURL string, persist func(*model.Feed) error) (*model.Feed, *locale.LocalizedErrorWrapper) {
+	prepareNewFeed(store, userID, feedCreationRequest, subscription, feedURL)
+
+	if storeErr := persist(subscription); storeErr != nil {
+		return nil, locale.NewLocalizedErrorWrapper(storeErr, "error.database_error", storeErr)
+	}
+
+	slog.Debug("Created feed",
+		slog.Int64("user_id", userID),
+		slog.Int64("feed_id", subscription.ID),
+		slog.String("feed_url", urllib.RedactedURL(subscription.FeedURL)),
+	)
+
+	icon.NewIconChecker(store, subscription).UpdateOrCreateFeedIcon()
+
+	return subscription, nil
+}
+
+// PrepareFoloRSS finishes parsing and processing outside the write transaction.
+func PrepareFoloRSS(ctx context.Context, store *storage.Storage, user int64, request *model.FeedCreationRequest, scope *rsshub.Scope, retry func()) (*model.Feed, []string, error) {
+	feed, aliases, failure := fetchNewFeed(ctx, request, scope, true, retry)
+	if failure != nil {
+		return nil, nil, fetcher.FeedFetchFailure(failure.Error(), 0)
+	}
+	prepareNewFeed(store, user, request, feed, feed.FeedURL)
+	return feed, aliases, nil
+}
+
+func PrepareFoloRSSHub(store *storage.Storage, user int64, request *model.FeedCreationRequest, feed *model.Feed) {
+	prepareNewFeed(store, user, request, feed, feed.FeedURL)
+}
+
+func prepareNewFeed(store *storage.Storage, userID int64, feedCreationRequest *model.FeedCreationRequest, subscription *model.Feed, feedURL string) {
 	subscription.UserID = userID
 	subscription.UserAgent = feedCreationRequest.UserAgent
 	subscription.Cookie = feedCreationRequest.Cookie
@@ -199,25 +266,10 @@ func storeNewFeed(store *storage.Storage, userID int64, feedCreationRequest *mod
 	subscription.CheckedNow()
 
 	processor.ProcessFeedEntries(store, subscription, userID, true)
-
-	if storeErr := persist(subscription); storeErr != nil {
-		return nil, locale.NewLocalizedErrorWrapper(storeErr, "error.database_error", storeErr)
-	}
-
-	slog.Debug("Created feed",
-		slog.Int64("user_id", userID),
-		slog.Int64("feed_id", subscription.ID),
-		slog.String("feed_url", urllib.RedactedURL(subscription.FeedURL)),
-	)
-
-	icon.NewIconChecker(store, subscription).UpdateOrCreateFeedIcon()
-
-	return subscription, nil
 }
 
 // RefreshFeed refreshes a feed.
 func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool) *locale.LocalizedErrorWrapper {
-	defer store.LockFoloRefresh()()
 	slog.Debug("Begin feed refresh process",
 		slog.Int64("user_id", userID),
 		slog.Int64("feed_id", feedID),
@@ -280,9 +332,32 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 			WithLastModified(originalFeed.LastModifiedHeader)
 	}
 
-	responseHandler := fetcher.NewResponseHandler(requestBuilder.ExecuteRequest(originalFeed.FeedURL))
+	var response *http.Response
+	var requestErr error
+	var fetchedBody []byte
+	reliable := os.Getenv("FOLO_ENABLED") == "1"
+	if reliable {
+		response, requestErr = requestBuilder.FetchFeedChecked(context.Background(), []rsshub.FetchTarget{{URL: originalFeed.FeedURL, Scope: scope}}, nil, func(response *http.Response) error {
+			if response.StatusCode == 304 {
+				return nil
+			}
+			var failure *locale.LocalizedErrorWrapper
+			fetchedBody, failure = fetcher.NewResponseHandler(response, nil).ReadBody(config.Opts.HTTPClientMaxBodySize())
+			if failure != nil {
+				return failure.Error()
+			}
+			return nil
+		})
+	} else {
+		response, requestErr = requestBuilder.ExecuteRequest(originalFeed.FeedURL)
+	}
+	responseHandler := fetcher.NewResponseHandler(response, requestErr)
 	defer responseHandler.Close()
 
+	var fetchFailure fetcher.FeedFailure
+	if errors.As(requestErr, &fetchFailure) && fetchFailure.RetryAfter > 0 {
+		originalFeed.ScheduleNextCheck(weeklyEntryCount, fetchFailure.RetryAfter)
+	}
 	if responseHandler.IsRateLimited() {
 		retryDelay := responseHandler.ParseRetryDelay()
 		calculatedNextCheckInterval := originalFeed.ScheduleNextCheck(weeklyEntryCount, retryDelay)
@@ -318,7 +393,11 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 			slog.String("last_modified_header", originalFeed.LastModifiedHeader),
 		)
 
-		responseBody, localizedError := responseHandler.ReadBody(config.Opts.HTTPClientMaxBodySize())
+		responseBody := fetchedBody
+		var localizedError *locale.LocalizedErrorWrapper
+		if !reliable {
+			responseBody, localizedError = responseHandler.ReadBody(config.Opts.HTTPClientMaxBodySize())
+		}
 		if localizedError != nil {
 			slog.Warn("Unable to fetch feed", slog.String("feed_url", urllib.RedactedURL(originalFeed.FeedURL)), slog.Any("error", localizedError.Error()))
 			return getTranslatedLocalizedError(store, userID, originalFeed, localizedError)
@@ -358,7 +437,11 @@ func RefreshFeed(store *storage.Storage, userID, feedID int64, forceRefresh bool
 func finishFeedRefresh(store *storage.Storage, originalFeed *model.Feed) *locale.LocalizedErrorWrapper {
 	originalFeed.ResetErrorCounter()
 
-	if storeErr := store.UpdateFeed(originalFeed); storeErr != nil {
+	update := store.UpdateFeed
+	if os.Getenv("FOLO_ENABLED") == "1" {
+		update = store.UpdateFeedPollState
+	}
+	if storeErr := update(originalFeed); storeErr != nil {
 		localizedError := locale.NewLocalizedErrorWrapper(storeErr, "error.database_error", storeErr)
 		return getTranslatedLocalizedError(store, originalFeed.UserID, originalFeed, localizedError)
 	}

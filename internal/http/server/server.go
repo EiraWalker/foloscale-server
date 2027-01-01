@@ -4,6 +4,7 @@
 package server // import "miniflux.app/v2/internal/http/server"
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
@@ -21,7 +22,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 )
 
-func StartWebServer(store *storage.Storage, pool *worker.Pool) ([]*http.Server, func()) {
+func StartWebServer(ctx context.Context, store *storage.Storage, pool *worker.Pool) ([]*http.Server, func()) {
 	var servers []*http.Server
 
 	autocertTLSConfig, challengeServer := setupAutocert(store)
@@ -59,8 +60,9 @@ func StartWebServer(store *storage.Storage, pool *worker.Pool) ([]*http.Server, 
 		}
 	}
 
+	router := newRouter(ctx, store, pool)
 	for _, t := range targets {
-		srv := newHTTPServer(t.address, NewRouter(store, pool))
+		srv := newHTTPServer(t.address, router)
 
 		switch t.mode {
 		case modeSystemd:

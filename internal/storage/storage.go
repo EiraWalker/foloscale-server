@@ -56,9 +56,3 @@ func (s *Storage) DBSize() (string, error) {
 
 	return size, nil
 }
-
-// LockFoloRefresh keeps a completed native poll from overwriting an RSSHub remap.
-func (s *Storage) LockFoloRefresh() func() {
-	s.foloRemapMu.RLock()
-	return s.foloRemapMu.RUnlock
-}

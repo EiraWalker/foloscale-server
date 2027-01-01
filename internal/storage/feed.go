@@ -448,6 +448,17 @@ func (s *Storage) UpdateFeed(feed *model.Feed) (err error) {
 	return nil
 }
 
+// UpdateFeedPollState only writes scheduler-owned values. A refresh can run
+// concurrently with changes to a subscription's label, category or fetch options.
+func (s *Storage) UpdateFeedPollState(feed *model.Feed) error {
+	_, err := s.db.Exec(`UPDATE feeds SET etag_header=$1,last_modified_header=$2,checked_at=$3,next_check_at=$4,
+		parsing_error_msg=$5,parsing_error_count=$6,language=$7
+		WHERE id=$8 AND user_id=$9 AND feed_url=$10 AND checked_at<=$3`,
+		feed.EtagHeader, feed.LastModifiedHeader, feed.CheckedAt, feed.NextCheckAt, feed.ParsingErrorMsg, feed.ParsingErrorCount, feed.Language,
+		feed.ID, feed.UserID, feed.FeedURL)
+	return err
+}
+
 // UpdateFeedError persists the parsing error fields for the given feed.
 func (s *Storage) UpdateFeedError(feed *model.Feed) (err error) {
 	query := `

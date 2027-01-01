@@ -7,13 +7,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
-	"strings"
+	"net/http"
+	"os"
 	"time"
 
 	"miniflux.app/v2/internal/config"
 	"miniflux.app/v2/internal/locale"
 	"miniflux.app/v2/internal/model"
+	"miniflux.app/v2/internal/proxyrotator"
 	"miniflux.app/v2/internal/reader/fetcher"
 	"miniflux.app/v2/internal/reader/parser"
 	"miniflux.app/v2/internal/rsshub"
@@ -33,69 +34,77 @@ var ErrRSSHubUnconfigured = errors.New("no RSSHub instance configured")
 // belong to that provider only. Conditional requests are intentionally omitted,
 // since the native validators don't identify their provider or configuration.
 func FetchRSSHub(ctx context.Context, logical string, providers []storage.FoloHub) (*RSSHubResult, error) {
-	if len(providers) == 0 {
+	return FetchRSSHubForImport(ctx, logical, providers, nil)
+}
+
+// Configure the ordered instances once per operation. Each fetch attempt binds
+// a distinct destination, credentials and private-network scope.
+func FetchRSSHubForImport(ctx context.Context, logical string, providers []storage.FoloHub, retry func()) (*RSSHubResult, error) {
+	targets := make([]rsshub.FetchTarget, 0, len(providers)+1)
+	ids := make(map[string]int64)
+	if os.Getenv("FOLO_RSSHUB_PUBLIC_FALLBACK") == "1" {
+		providers = append(append([]storage.FoloHub(nil), providers...), storage.FoloHub{Base: rsshub.PublicBase})
+	}
+	for _, hub := range providers {
+		base, err := rsshub.Base(hub.Base)
+		if err != nil {
+			continue
+		}
+		scope, err := rsshub.InstanceScope(base, hub.Key)
+		if err != nil {
+			continue
+		}
+		target, err := rsshub.Resolve(logical, base)
+		if err != nil {
+			return nil, fetcher.FeedFailure{Code: "invalid_feed"}
+		}
+		addr := target.String()
+		if _, ok := ids[addr]; ok {
+			continue
+		}
+		ids[addr] = hub.ID
+		targets = append(targets, rsshub.FetchTarget{URL: addr, Scope: scope})
+	}
+	if len(targets) == 0 {
 		return nil, ErrRSSHubUnconfigured
 	}
-	var failures []string
-	for i, hub := range providers {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		result, reason := fetchRSSHub(ctx, logical, hub)
-		if result != nil {
-			return result, nil
-		}
-		failures = append(failures, fmt.Sprintf("attempt %d: %s", i+1, reason))
-	}
-	return nil, fmt.Errorf("%w (%s)", ErrRSSHubFetch, strings.Join(failures, "; "))
-}
-
-func fetchRSSHub(ctx context.Context, logical string, hub storage.FoloHub) (*RSSHubResult, string) {
-	base, err := rsshub.Base(hub.Base)
-	if err != nil {
-		return nil, "invalid instance URL"
-	}
-	scope, err := rsshub.InstanceScope(base, hub.Key)
-	if err != nil {
-		return nil, "instance is not allowed"
-	}
-	target, err := rsshub.Resolve(logical, base)
-	if err != nil {
-		return nil, "invalid route"
-	}
-	response, err := fetcher.NewRequestBuilder().WithContext(ctx).WithFoloScope(scope).
+	builder := fetcher.NewRequestBuilder().
 		WithUserAgent("", config.Opts.HTTPClientUserAgent()).
-		WithTimeout(config.Opts.HTTPClientTimeout()).ExecuteRequest(target.String())
-	if err != nil {
-		if errors.Is(err, fetcher.ErrFoloScope) || errors.Is(err, fetcher.ErrPrivateNetworkHost) {
-			return nil, "destination or redirect not allowed"
+		WithProxyRotator(proxyrotator.ProxyRotatorInstance).
+		WithCustomApplicationProxyURL(config.Opts.HTTPClientProxyURL())
+	var result *RSSHubResult
+	response, err := builder.FetchFeedChecked(ctx, targets, retry, func(response *http.Response) error {
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return fetcher.FeedFailure{Code: "invalid_feed"}
 		}
-		return nil, "network failure or timeout"
-	}
-	reader := fetcher.NewResponseHandler(response, nil)
-	defer reader.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Sprintf("HTTP %d", response.StatusCode)
-	}
-	if reader.LocalizedError() != nil {
-		return nil, "upstream refused the feed"
-	}
-	body, failure := reader.ReadBody(config.Opts.HTTPClientMaxBodySize())
-	if failure != nil {
-		return nil, "could not read the feed"
-	}
-	feed, err := parser.ParseFeed(reader.EffectiveURL(), bytes.NewReader(body))
-	if err != nil {
-		return nil, "invalid feed"
-	}
-	feed.FeedURL = target.String()
-	return &RSSHubResult{feed, hub.ID, max(feed.TTL, reader.CacheControlMaxAge(), reader.Expires())}, ""
-}
-
-func CreateRSSHubFeed(ctx context.Context, store *storage.Storage, request *model.FeedCreationRequest, result *RSSHubResult, meta storage.FoloSubscription) (*model.Feed, *locale.LocalizedErrorWrapper) {
-	return storeNewFeed(store, meta.UserID, request, result.Feed, request.FeedURL, func(feed *model.Feed) error {
-		return store.CreateFoloRSSHubFeed(ctx, feed, meta)
+		reader := fetcher.NewResponseHandler(response, nil)
+		body, failure := reader.ReadBody(config.Opts.HTTPClientMaxBodySize())
+		if failure != nil {
+			return fetcher.FeedFetchFailure(failure.Error(), 0)
+		}
+		address := reader.EffectiveURL()
+		feed, err := parser.ParseFeed(address, bytes.NewReader(body))
+		if err != nil {
+			return fetcher.FeedFailure{Code: "invalid_feed"}
+		}
+		feed.FeedURL = address
+		providerID := ids[address]
+		if _, found := ids[address]; !found {
+			for _, target := range targets {
+				if rsshub.Within(response.Request.URL, target.Scope.Base) {
+					providerID = ids[target.URL]
+					break
+				}
+			}
+		}
+		result = &RSSHubResult{feed, providerID, max(feed.TTL, reader.CacheControlMaxAge(), reader.Expires())}
+		return nil
 	})
+	if err != nil {
+		return nil, errors.Join(ErrRSSHubFetch, err)
+	}
+	defer response.Body.Close()
+	return result, nil
 }
 
 func refreshRSSHub(ctx context.Context, store *storage.Storage, feed *model.Feed, logical string, binding *int64, weeklyCount int, force bool) *locale.LocalizedErrorWrapper {
@@ -103,8 +112,19 @@ func refreshRSSHub(ctx context.Context, store *storage.Storage, feed *model.Feed
 	if err != nil {
 		return getTranslatedLocalizedError(store, feed.UserID, feed, locale.NewLocalizedErrorWrapper(err, "error.database_error", err))
 	}
+	if len(order) == 0 {
+		if u, err := rsshub.HTTPURL(feed.FeedURL); err == nil {
+			if _, ok := rsshub.PublicLogical(u); ok {
+				order = []storage.FoloHub{{Base: rsshub.PublicBase}}
+			}
+		}
+	}
 	result, err := FetchRSSHub(ctx, logical, storage.FoloHubAttempts(order, binding))
 	if err != nil {
+		var failure fetcher.FeedFailure
+		if errors.As(err, &failure) && failure.RetryAfter > 0 {
+			feed.ScheduleNextCheck(weeklyCount, failure.RetryAfter)
+		}
 		return getTranslatedLocalizedError(store, feed.UserID, feed, locale.NewLocalizedErrorWrapper(err, ""))
 	}
 	if err := applyFeedRefresh(store, feed, result.Feed, weeklyCount, result.Delay, force); err != nil {

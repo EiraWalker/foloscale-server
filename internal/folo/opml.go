@@ -3,11 +3,11 @@
 package folo
 
 import (
-	"encoding/json"
 	"encoding/xml"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"miniflux.app/v2/internal/rsshub"
 	"miniflux.app/v2/internal/storage"
@@ -128,54 +128,47 @@ func (s *server) registerOPML() {
 		}
 		return data(w, obj{"subscriptions": entries, "remaining": max(0, s.quota-len(feeds))})
 	})
+	// Preserve the legacy response while running work through the same durable queue.
 	s.add("POST /subscriptions/import", true, func(w http.ResponseWriter, r *http.Request) error {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		if err := r.ParseMultipartForm(1 << 20); err != nil {
-			return bad(422, "Expected an OPML upload of at most 1 MiB")
-		}
-		defer r.MultipartForm.RemoveAll()
-		file, _, err := r.FormFile("file")
-		if err != nil {
-			return bad(422, "OPML file required")
-		}
-		defer file.Close()
-		entries, err := readOPML(xml.NewDecoder(file), idOf(userKind, uid(r)))
+		items, err := s.importUpload(w, r)
 		if err != nil {
 			return err
 		}
-		var selected map[string]bool
-		if raw := r.FormValue("items"); raw != "" {
-			var items []string
-			if json.Unmarshal([]byte(raw), &items) != nil || len(items) > 500 {
-				return bad(422, "Invalid OPML selection")
-			}
-			selected = map[string]bool{}
-			for _, url := range items {
-				selected[url] = true
-			}
+		id, err := s.store.StartFoloImport(r.Context(), uid(r), "", items)
+		if err != nil {
+			return importBeginError(err)
 		}
-		added, conflicts, failed := []obj{}, []obj{}, []obj{}
-		for _, item := range entries {
-			if selected != nil && !selected[item.URL] {
-				continue
-			}
-			feed, _, created, err := s.subscribe(r.Context(), uid(r), feedChange{URL: item.URL, Title: item.Title, Category: item.Category, View: &item.View, IsPrivate: item.Private, HideFromTimeline: item.Hidden})
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			job, err := s.store.FoloImport(r.Context(), uid(r), id)
 			if err != nil {
-				failed = append(failed, obj{"url": item.URL, "title": item.Title})
-				continue
+				return err
 			}
-			result := obj{"id": idOf(feedKind, feed.ID), "url": item.URL, "title": feed.Title}
-			if created {
-				added = append(added, result)
-			} else {
-				conflicts = append(conflicts, result)
+			if job.Finished != nil {
+				added, conflicts, failed := []obj{}, []obj{}, []obj{}
+				for _, i := range job.Items {
+					result := obj{"url": i.URL, "title": i.Title}
+					if i.FeedID != nil {
+						result["id"] = idOf(feedKind, *i.FeedID)
+					}
+					switch i.Status {
+					case "succeeded":
+						added = append(added, result)
+					case "existing":
+						conflicts = append(conflicts, result)
+					default:
+						failed = append(failed, result)
+					}
+				}
+				return data(w, obj{"successfulItems": added, "conflictItems": conflicts, "parsedErrorItems": failed})
+			}
+			select {
+			case <-r.Context().Done():
+				return nil
+			case <-ticker.C:
 			}
 		}
-		head, err := s.store.FoloSyncHead(r.Context(), uid(r))
-		if err != nil {
-			return err
-		}
-		return wire(w, obj{"code": 0, "lastSyncId": head, "data": obj{"successfulItems": added, "conflictItems": conflicts, "parsedErrorItems": failed}})
 	})
 	s.add("GET /subscriptions/export", true, func(w http.ResponseWriter, r *http.Request) error {
 		feeds, err := s.store.Feeds(uid(r))

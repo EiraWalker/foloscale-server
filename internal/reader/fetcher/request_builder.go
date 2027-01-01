@@ -50,6 +50,12 @@ const (
 )
 
 type RequestBuilder struct {
+	strictFeed  bool
+	directFeed  bool
+	proxyFixed  bool
+	fixedProxy  *url.URL
+	fixedSource proxySource
+
 	foloScope          *rsshub.Scope
 	requestContext     context.Context
 	resourceContext    context.Context
@@ -208,7 +214,13 @@ func (r *RequestBuilder) WithoutCompression() *RequestBuilder {
 	return r
 }
 
-func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, error) {
+func (r *RequestBuilder) selectedProxy() (*url.URL, proxySource, error) {
+	if r.directFeed {
+		return nil, proxySourceNone, nil
+	}
+	if r.proxyFixed {
+		return r.fixedProxy, r.fixedSource, nil
+	}
 	var clientProxyURL *url.URL
 	proxySource := proxySourceNone
 
@@ -217,7 +229,7 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 		var err error
 		clientProxyURL, err = url.Parse(r.feedProxyURL)
 		if err != nil {
-			return nil, fmt.Errorf(`fetcher: invalid feed proxy URL %q: %w`, r.feedProxyURL, err)
+			return nil, proxySourceFeed, fmt.Errorf(`fetcher: invalid feed proxy URL %q: %w`, r.feedProxyURL, err)
 		}
 		proxySource = proxySourceFeed
 	case r.useClientProxy && r.clientProxyURL != nil:
@@ -228,6 +240,14 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 		proxySource = proxySourceRotator
 	}
 
+	return clientProxyURL, proxySource, nil
+}
+
+func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, error) {
+	clientProxyURL, proxySource, err := r.selectedProxy()
+	if err != nil {
+		return nil, err
+	}
 	directDialer := &net.Dialer{
 		Timeout:   10 * time.Second, // Default is 30s.
 		KeepAlive: 15 * time.Second, // Default is 30s.
@@ -241,12 +261,16 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 	// The environment proxy is resolved with httpproxy rather than
 	// http.ProxyFromEnvironment, which caches the environment on first use.
 	routingTransport := &proxyRoutingTransport{
-		selectProxy: httpproxy.FromEnvironment().ProxyFunc(),
-		trustProxy:  true,
-		foloScope:   r.foloScope,
-		foloPublic:  r.resourceContext != nil,
+		selectProxy:    httpproxy.FromEnvironment().ProxyFunc(),
+		trustProxy:     true,
+		foloScope:      r.foloScope,
+		pinProxyTarget: r.strictFeed,
+		foloPublic:     r.resourceContext != nil,
 	}
 
+	if r.directFeed {
+		routingTransport.selectProxy = func(*url.URL) (*url.URL, error) { return nil, nil }
+	}
 	if clientProxyURL != nil {
 		allowPrivateFeedProxy := config.Opts != nil && config.Opts.FetcherAllowPrivateFeedProxy()
 		routingTransport.selectProxy = func(*url.URL) (*url.URL, error) { return clientProxyURL, nil }
@@ -359,6 +383,26 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 		Timeout: r.clientTimeout,
 	}
 
+	if r.strictFeed {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			start := via[0].URL
+			if start.Host != req.URL.Host || start.Scheme != req.URL.Scheme {
+				req.Header.Del("Cookie")
+				req.Header.Del("Authorization")
+				req.Header.Del("Referer")
+				if start.RawQuery != "" || start.User != nil {
+					return ErrFoloScope
+				}
+			}
+			if req.URL.User != nil {
+				return ErrFoloScope
+			}
+			return nil
+		}
+	}
 	if r.withoutRedirects {
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -415,16 +459,19 @@ func (r *RequestBuilder) ExecuteRequest(requestURL string) (*http.Response, erro
 
 	req.Header.Set("Connection", "close")
 
-	slog.Debug("Making outgoing request", slog.Group("request",
-		slog.String("method", req.Method),
-		slog.String("url", urllib.RedactedURL(req.URL.String())),
-		slog.Any("headers", redactedHeaders(req.Header)),
-		slog.Bool("without_redirects", r.withoutRedirects),
-		slog.Bool("use_app_client_proxy", r.useClientProxy),
-		slog.String("client_proxy_url", clientProxyURLRedacted),
-		slog.Bool("ignore_tls_errors", r.ignoreTLSErrors),
-		slog.Bool("disable_http2", r.disableHTTP2),
-	))
+	if !r.strictFeed {
+		slog.Debug("Making outgoing request", slog.Group("request",
+			slog.String("method", req.Method),
+			slog.String("url", urllib.RedactedURL(req.URL.String())),
+			slog.Any("headers", redactedHeaders(req.Header)),
+			slog.Bool("without_redirects", r.withoutRedirects),
+			slog.Bool("use_app_client_proxy", r.useClientProxy),
+			slog.String("client_proxy_url", clientProxyURLRedacted),
+			slog.Bool("ignore_tls_errors", r.ignoreTLSErrors),
+			slog.Bool("disable_http2", r.disableHTTP2),
+		))
+
+	}
 
 	response, err := client.Do(req)
 	return response, urllib.RedactURLInError(err)
@@ -548,11 +595,12 @@ type proxyRoute struct {
 
 // proxyRoutingTransport selects the proxy of each request and records it in the request context.
 type proxyRoutingTransport struct {
-	foloScope   *rsshub.Scope
-	foloPublic  bool
-	transport   *http.Transport
-	selectProxy func(*url.URL) (*url.URL, error)
-	trustProxy  bool
+	foloScope      *rsshub.Scope
+	foloPublic     bool
+	transport      *http.Transport
+	selectProxy    func(*url.URL) (*url.URL, error)
+	trustProxy     bool
+	pinProxyTarget bool
 }
 
 func (t *proxyRoutingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -580,8 +628,60 @@ func (t *proxyRoutingTransport) RoundTrip(req *http.Request) (*http.Response, er
 		target.RawQuery = query.Encode()
 		request.URL = &target
 	}
-	response, err := t.transport.RoundTrip(request)
-	if response != nil && t.foloScope != nil {
+	transport := t.transport
+	if t.pinProxyTarget && proxyURL != nil && err == nil {
+		// Resolve once locally and give the proxy the checked address, including
+		// for CONNECT. Keep the original Host and TLS server name.
+		if req.URL.Scheme != "https" && (request.Header.Get("Authorization") != "" || request.Header.Get("Cookie") != "" || request.URL.RawQuery != "") {
+			return nil, ErrFoloScope
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(req.Context(), "ip", req.URL.Hostname())
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, ErrHostnameResolution
+		}
+		for _, ip := range ips {
+			if urllib.IsNonPublicIP(net.IP(ip.AsSlice())) {
+				return nil, ErrPrivateNetworkHost
+			}
+		}
+		dst := *request.URL
+		port := dst.Port()
+		if port == "" {
+			port = "80"
+			if dst.Scheme == "https" {
+				port = "443"
+			}
+		}
+		dst.Host = net.JoinHostPort(ips[0].String(), port)
+		request.URL = &dst
+		request.Host = req.URL.Host
+		transport = t.transport.Clone()
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		}
+		transport.TLSClientConfig.ServerName = req.URL.Hostname()
+		if proxyURL.Scheme == "https" {
+			proxyTLS := &tls.Config{ServerName: proxyURL.Hostname()}
+			transport.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := transport.DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				wrapped := tls.Client(conn, proxyTLS)
+				if err = wrapped.HandshakeContext(ctx); err != nil {
+					conn.Close()
+					return nil, err
+				}
+				return wrapped, nil
+			}
+		}
+		defer transport.CloseIdleConnections()
+	}
+	response, err := transport.RoundTrip(request)
+	if response != nil && (t.foloScope != nil || t.pinProxyTarget) {
 		// The access key belongs to this request only, never to the persisted feed URL.
 		response.Request = req
 	}

@@ -23,7 +23,6 @@ import (
 	"miniflux.app/v2/internal/reader/subscription"
 	"miniflux.app/v2/internal/rsshub"
 	"miniflux.app/v2/internal/storage"
-	"miniflux.app/v2/internal/validator"
 )
 
 type target struct {
@@ -263,97 +262,132 @@ func feedFailure(err *locale.LocalizedErrorWrapper) error {
 	return bad(502, "Miniflux could not fetch or parse the feed")
 }
 func (s *server) subscribe(ctx context.Context, user int64, input feedChange) (*model.Feed, storage.FoloSubscription, bool, error) {
+	feed, meta, created, err := s.subscribeImport(ctx, user, input, nil)
+	if err == nil {
+		return feed, meta, created, nil
+	}
+	var failure fetcher.FeedFailure
+	switch {
+	case errors.Is(err, storage.ErrFoloQuota):
+		err = bad(409, "Local subscription quota reached")
+	case errors.Is(err, storage.ErrFoloCategory), errors.Is(err, feedhandler.ErrRSSHubUnconfigured):
+		err = bad(422, "Configure a category or RSSHub instance first")
+	case errors.As(err, &failure):
+		code := 502
+		switch failure.Code {
+		case "timeout":
+			code = 504
+		case "authentication", "invalid_feed", "destination_blocked":
+			code = 422
+		case "http_404", "http_410":
+			code = 404
+		case "rate_limited":
+			code = 429
+		}
+		err = bad(code, failure.Code)
+	}
+	return feed, meta, created, err
+}
+
+func (s *server) subscribeImport(ctx context.Context, user int64, input feedChange, item *storage.FoloImportItem) (*model.Feed, storage.FoloSubscription, bool, error) {
 	var meta storage.FoloSubscription
 	if err := input.validate(); err != nil {
 		return nil, meta, false, err
 	}
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	input.URL = strings.TrimSpace(input.URL)
-	existing, known, err := s.lookup(ctx, user, "", input.URL)
+	address := strings.TrimSpace(input.URL)
+	raw := address
+	public := false
+	if u, err := rsshub.HTTPURL(address); err == nil {
+		if logical, ok := rsshub.PublicLogical(u); ok {
+			address, public = logical, true
+		}
+	}
+	existing, known, err := s.lookup(ctx, user, "", address)
 	if err != nil {
 		return nil, meta, false, err
 	}
 	if existing != nil {
+		if item != nil {
+			if err = s.store.FinishFoloImport(ctx, item, "existing", "", false, &existing.ID); err != nil {
+				return nil, meta, false, err
+			}
+		}
 		return existing, known, false, nil
 	}
-	rows, err := s.store.Feeds(user)
-	if err != nil {
-		return nil, meta, false, err
-	}
-	if len(rows) >= s.quota {
-		return nil, meta, false, bad(409, "Local subscription quota reached")
-	}
-	category, err := s.category(user, input.Category)
-	if err != nil {
-		return nil, meta, false, err
-	}
-	if category == nil {
-		return nil, meta, false, bad(422, "Create a Miniflux category first")
-	}
-	modelInput := &model.FeedCreationRequest{CategoryID: category.ID, HideGlobally: input.HideFromTimeline != nil && *input.HideFromTimeline}
 	meta = storage.FoloSubscription{UserID: user, Label: input.Title, Private: input.IsPrivate == nil || *input.IsPrivate}
 	if input.View != nil {
 		meta.View = *input.View
 	}
-	var f *model.Feed
-	var feedErr *locale.LocalizedErrorWrapper
-	if isLogical(input.URL) {
-		logical, err := rsshub.Logical(input.URL)
+	request := &model.FeedCreationRequest{HideGlobally: input.HideFromTimeline != nil && *input.HideFromTimeline}
+	retry := func() {
+		if item != nil {
+			s.store.FoloImportRetrying(ctx, item)
+		}
+	}
+	var feed *model.Feed
+	var aliases []string
+	if isLogical(address) {
+		logical, err := rsshub.Logical(address)
 		if err != nil {
-			return nil, meta, false, bad(422, err.Error())
+			return nil, meta, false, bad(422, "Invalid RSSHub URL")
 		}
 		attempts, binding, err := s.rsshubAttempts(ctx, user, input.InstanceID)
-		if err != nil {
+		if err != nil && !public {
 			return nil, meta, false, err
 		}
-		result, err := feedhandler.FetchRSSHub(ctx, logical, attempts)
+		if public && len(attempts) == 0 {
+			if p, ok := err.(problem); !ok || p.status != 422 || input.InstanceID != "" {
+				return nil, meta, false, err
+			}
+			attempts = []storage.FoloHub{{Base: rsshub.PublicBase}}
+		}
+		result, err := feedhandler.FetchRSSHubForImport(ctx, logical, attempts, retry)
 		if err != nil {
-			return nil, meta, false, bad(502, err.Error())
+			return nil, meta, false, err
 		}
 		meta.Logical, meta.InheritPrimary = &logical, binding == nil
 		if binding != nil && *binding > 0 {
 			meta.InstanceID = binding
 		}
-		// Keep the keyless transport URL for native metadata consumers. It is never
-		// used to resolve an RSSHub subscription or changed when providers change.
-		modelInput.FeedURL = result.Feed.FeedURL
-		if s.store.FeedURLExists(user, modelInput.FeedURL) {
-			modelInput.FeedURL = logical
+		feed = result.Feed
+		publicBase, _ := rsshub.Base(rsshub.PublicBase)
+		if canonical, err := rsshub.Resolve(logical, publicBase); err == nil {
+			aliases = append(aliases, canonical.String())
 		}
-		f, feedErr = feedhandler.CreateRSSHubFeed(ctx, s.store, modelInput, result, meta)
+		if public {
+			aliases = append(aliases, raw)
+		}
+		feedhandler.PrepareFoloRSSHub(s.store, user, request, feed)
 	} else {
 		if input.InstanceID != "" {
 			return nil, meta, false, bad(422, "An RSSHub URL is required to select an instance")
 		}
-		destination, err := ordinaryFeedTarget(input.URL)
+		destination, err := ordinaryFeedTarget(address)
 		if err != nil {
 			return nil, meta, false, err
 		}
-		modelInput.FeedURL = destination.u.String()
-		if err := validator.ValidateFeedCreation(s.store, user, modelInput); err != nil {
-			return nil, meta, false, bad(422, "Invalid feed URL or category")
-		}
-		f, feedErr = feedhandler.CreateFeedWithFoloScope(s.store, user, modelInput, destination.scope)
-	}
-	if feedErr != nil {
-		if errorKind(feedErr.Error()) == "23505" || errors.Is(feedErr.Error(), feedhandler.ErrDuplicatedFeed) {
-			return nil, meta, false, bad(409, "Already subscribed to this feed")
-		}
-		return nil, meta, false, feedFailure(feedErr)
-	}
-	meta.FeedID = f.ID
-	if meta.Logical == nil {
-		if err = s.store.PutFoloSubscription(ctx, meta); err != nil {
-			if cleanup := s.store.RemoveFeed(user, f.ID); cleanup != nil {
-				return nil, meta, false, errors.Join(err, cleanup)
-			}
+		request.FeedURL = destination.u.String()
+		feed, aliases, err = feedhandler.PrepareFoloRSS(ctx, s.store, user, request, destination.scope, retry)
+		if err != nil {
 			return nil, meta, false, err
 		}
 	}
-	f.Category = category
-	return f, meta, true, nil
+	category := strings.TrimSpace(optional(input.Category))
+	if category == "" {
+		category = storage.FoloUncategorized
+	}
+	id, created, err := s.store.CreateFoloFeed(ctx, feed, meta, category, s.quota, aliases, item)
+	if err != nil {
+		return nil, meta, false, err
+	}
+	if !created {
+		existing, stored, err := s.lookup(ctx, user, idOf(feedKind, id), "")
+		return existing, stored, false, err
+	}
+	meta.FeedID = id
+	return feed, meta, true, nil
 }
+
 func (s *server) discovery(ctx context.Context, user int64, address string) ([]obj, error) {
 	if isLogical(address) {
 		logical, err := rsshub.Logical(address)

@@ -74,5 +74,8 @@ func migrateFolo(db *sql.DB) error {
 	if err := migrateFoloHubPreferences(tx); err != nil {
 		return err
 	}
+	if err := migrateFoloImport(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }

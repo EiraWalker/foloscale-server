@@ -76,6 +76,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 }
 
 type server struct {
+	importsDone   <-chan struct{}
 	store         *storage.Storage
 	mux           *http.ServeMux
 	quota         int
@@ -149,6 +150,10 @@ func needsUpstreamSlot(pattern string) bool {
 }
 
 func New(store *storage.Storage) http.Handler {
+	return NewWithContext(context.Background(), store)
+}
+
+func NewWithContext(ctx context.Context, store *storage.Storage) http.Handler {
 	s := newServer(store)
 	s.add("GET /healthz", false, func(w http.ResponseWriter, r *http.Request) error {
 		if err := store.Ping(); err != nil {
@@ -185,6 +190,10 @@ func New(store *storage.Storage) http.Handler {
 	s.add("PUT /entries/media-progress", true, s.saveMediaProgress)
 	s.registerRSSHub()
 	s.registerOPML()
+	s.registerImportJobs()
+	if store != nil {
+		s.importsDone = s.runImports(ctx)
+	}
 	return s
 }
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

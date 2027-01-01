@@ -12,6 +12,25 @@ import (
 )
 
 const Prefix = "rsshub://"
+const PublicBase = "https://rsshub.app/"
+
+type FetchTarget struct {
+	URL   string
+	Scope *Scope
+}
+
+// PublicLogical accepts only the official HTTPS RSSHub origin.
+func PublicLogical(u *url.URL) (string, bool) {
+	if u.Scheme != "https" || u.Host != "rsshub.app" || u.Path == "/" {
+		return "", false
+	}
+	address := Prefix + strings.TrimPrefix(u.EscapedPath(), "/")
+	if u.RawQuery != "" {
+		address += "?" + u.RawQuery
+	}
+	logical, err := Logical(address)
+	return logical, err == nil
+}
 
 var namespace = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
@@ -19,6 +38,7 @@ type Scope struct {
 	Base    *url.URL
 	Key     string
 	Private bool
+	RSSHub  bool
 }
 
 func HTTPURL(value string) (*url.URL, error) {
@@ -87,7 +107,7 @@ func InstanceScope(base *url.URL, key string) (*Scope, error) {
 	if base.Scheme != "https" && !private {
 		return nil, errors.New("RSSHub requires HTTPS or an explicitly trusted base")
 	}
-	return &Scope{Base: base, Key: key, Private: private}, nil
+	return &Scope{Base: base, Key: key, Private: private, RSSHub: true}, nil
 }
 func OrdinaryScope(target *url.URL) *Scope {
 	for _, item := range strings.Split(os.Getenv("FOLO_TRUSTED_FEED_BASES"), ",") {
@@ -123,7 +143,8 @@ func Logical(value string) (string, error) {
 			return "", errors.New("invalid RSSHub query")
 		}
 		for name := range values {
-			if strings.EqualFold(name, "key") || strings.EqualFold(name, "code") {
+			switch strings.ToLower(name) {
+			case "key", "code", "token", "access_key", "access_token", "api_key", "apikey", "authorization", "auth", "cookie", "password", "secret":
 				delete(values, name)
 			}
 		}
